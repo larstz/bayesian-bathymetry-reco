@@ -35,7 +35,7 @@ set_theme!(theme_latexfonts(),
             colormap = :tab10,
             colorrange = (1, 10))
 
-experiment = "data/results/paper_results/height_test/toy_tests/sensor-2-3-4/prior-uniform-uniform-uniform/proposal-rw/stepsize-0.1-0.005-0.01/first"#ARGS[1]
+experiment = "data/results/paper_results/peak_test/05/toy_tests/sensor-2-3-4/prior-uniform-uniform/proposal-rw/stepsize-0.1-0.01" # "data/results/paper_results/height_test/toy_tests/sensor-2-3-4/prior-uniform-uniform-uniform/proposal-rw/stepsize-0.1-0.005-0.01/first"#ARGS[1]
 chain_list = String[]
 configs = String[]
 for (exp,_, files) in walkdir(experiment)
@@ -49,9 +49,12 @@ chains = filter(x -> occursin(r"chain_[0-9]+.jls", x), chain_list)
 targets = [match(r"\[.+\]", x).match for x in chains]
 targets_vec = unique(Meta.parse.(targets) .|> eval)
 
+# evaluate the number of parameters in the target vector, which is the same for all chains
+n_params = size(targets_vec[1])[1]
+
 mu_targets = [x[1] for x in targets_vec]
-s2_targets = [x[2] for x in targets_vec]
-h_targets = size(targets_vec[1])[1] < 3 ? [0.2 for x in targets_vec] : [x[3] for x in targets_vec]
+s2_targets = [sqrt(x[2]) for x in targets_vec]
+h_targets = n_params < 3 ? [0.2 for x in targets_vec] : [x[3] for x in targets_vec]
 
 n_targets = length(targets_vec)
 n_chains = round(Int64, length(chains)/n_targets)
@@ -61,16 +64,18 @@ samples = deserialize.(chains)
 # adapt to new format also storing loglikelihood and logprior
 for (i, sample) in enumerate(samples)
     if size(sample,2) >= 6
-        samples[i] = sample[:, [1,2,3,4,end]] # keep only mu, s2, logp, ar
+        samples[i] = n_params < 3 ? sample[:, [1,2,3,end]] : sample[:, [1,2,3,4,end]] # keep only mu, s2, logp, ar
     end
 end
 
+chain_params =  n_params < 3 ? 3 : 4
+
 chain_tensor = reshape(hcat(samples...), size(samples[1])[1], size(samples[1])[2], n_chains, n_targets)
-chain_tensor = chain_tensor[:, 1:4, :, :]
+chain_tensor = chain_tensor[:, 1:chain_params, :, :]
 burn_in = 200
 chain_tensor = chain_tensor[burn_in:end, :, :, :]
-param_names = ["mu", "s2", "h", "lp"]
-mean_lp = mean(chain_tensor[:, 4, :, :], dims=1)
+param_names = n_params < 3 ? ["mu", "s2", "lp"] : ["mu", "s2", "h", "lp"]
+mean_lp = mean(chain_tensor[:, chain_params, :, :], dims=1)
 d_lp = maximum(mean_lp, dims=2) .- mean_lp
 
 exp_id = [reshape(d_lp[:,:,i].<2, 7) for i in 1:n_targets]
@@ -78,25 +83,33 @@ exp_id = [reshape(d_lp[:,:,i].<2, 7) for i in 1:n_targets]
 mu_means = zeros(n_targets)
 s2_means = zeros(n_targets)
 h_means = zeros(n_targets)
-mu_error = zeros(n_targets)
-s2_error = zeros(n_targets)
-h_error = zeros(n_targets)
-ci_low = zeros(n_targets, 3)
-ci_high = zeros(n_targets, 3)
+mu_mcse = zeros(n_targets)
+s2_mcse = zeros(n_targets)
+h_mcse = zeros(n_targets)
+mu_hpd = zeros(n_targets, 2)
+s2_hpd = zeros(n_targets, 2)
+h_hpd = zeros(n_targets, 2)
+ci_low = zeros(n_targets, n_params)
+ci_high = zeros(n_targets, n_params)
 nrmse_vals = zeros(n_targets)
 for (i, id) in enumerate(exp_id)
     mu_means[i] = mean(chain_tensor[:, 1, id, i])
     s2_means[i] = mean(chain_tensor[:, 2, id, i])
-    h_means[i] = mean(chain_tensor[:, 3, id, i])
+    h_means[i] = n_params < 3 ? 0.2 : mean(chain_tensor[:, n_params, id, i])
     temp_chain = Chains(chain_tensor[:, :, id, i], param_names, Dict(:internal => [:lp, :ar]))
     error = mcse(temp_chain)
     n_eff = ess(temp_chain)[:, :ess]
     t_d = [quantile(TDist(n_e - 1), 0.975) for n_e in n_eff]
-    mu_error[i] = t_d[1] * error[:mu,:mcse]
-    s2_error[i] = t_d[2] * error[:s2,:mcse]
-    h_error[i] = t_d[3] * error[:h,:mcse]
+    mu_mcse[i] = t_d[1] * error[:mu,:mcse]
+    s2_mcse[i] = t_d[2] * error[:s2,:mcse]
+    h_mcse[i] = n_params < 3 ? 0 : t_d[3] * error[:h,:mcse]
+
     ci_low[i, :] = hpd(temp_chain)[:, :lower]
     ci_high[i,:] = hpd(temp_chain)[:, :upper]
+
+    mu_hpd[i] = [ci_low[i, 1], ci_high[i, 1]]
+    s2_hpd[i] = [ci_low[i, 2], ci_high[i, 2]]
+    h_hpd[i] = n_params < 3 ? [0.2, 0.2] : [ci_low[i, 3], ci_high[i, 3]]
 
     nrmse_vals[i] = nrmse(targets_vec[i], [mu_means[i], s2_means[i], h_means[i]])
 end
@@ -152,7 +165,7 @@ figm = Figure()
 axm = Axis(figm[1,1], title=title, xlabel=xlabel, ylabel=L"(reco-target) $b_p$", yticks=-1:0.5:1)
 ylims!(axm, ylims_m...)
 lines!(axm, target, zeros(length(target)), color = 4, colormap = :tab10, colorrange = (1, 10))
-errorbars!(axm, target, (res_p), mu_error, color=:black, whiskerwidth=6)
+errorbars!(axm, target, (res_p), (res_p.-mu_hpd[:, 1], mu_hpd[:, 2].-res_p), color=:black, whiskerwidth=6)
 scatter!(axm, target, (res_p), color = 1, colormap = :tab10, colorrange = (1, 10), marker=Circle)
 # check if residual lies within ylims, if not, draw an arrow to indicate that the point is outside the plot range
 for (i, r) in enumerate(res_p)
@@ -170,7 +183,7 @@ figs = Figure()
 axs = Axis(figs[1,1], title=title, xlabel=xlabel, ylabel=L"(reco - target) $b_w$", yticks=-0.1:0.05:0.25)
 ylims!(axs, ylims_s...)
 lines!(axs, target, zeros(length(target)), color = 4, colormap = :tab10, colorrange = (1, 10))
-errorbars!(axs, target, (res_w), s2_error, color=:black, whiskerwidth=6)
+errorbars!(axs, target, (res_w), (res_w.-s2_hpd[:, 1], s2_hpd[:, 2].-res_w), color=:black, whiskerwidth=6)
 scatter!(axs, target, (res_w),color = 1, colormap = :tab10, colorrange = (1, 10), marker=Circle)
 #axislegend(axs, position=legend_position[2], padding=1)
 for (i, r) in enumerate(res_w)
@@ -181,19 +194,22 @@ for (i, r) in enumerate(res_w)
     end
 end
 
-res_h = h_means .- h_targets
-figh = Figure()
-axh = Axis(figh[1,1], title=title, xlabel=xlabel, ylabel=L"(reco - target) $b_h$", yticks=-0.1:0.05:0.25)
-ylims!(axh, ylims_h...)
-lines!(axh, target, zeros(length(target)), color = 4, colormap = :tab10, colorrange = (1, 10))
-errorbars!(axh, target, (res_h), h_error, color=:black, whiskerwidth=6)
-scatter!(axh, target, (res_h), color = 1, colormap = :tab10, colorrange = (1, 10), marker=Circle)
-#axislegend(axh, position=legend_position[2], padding=1)
-for (i, r) in enumerate(res_h)
-    if r < ylims_h[1]
-        scatter!(axh, [target[i]], [ylims_h[1] + 0.1 * (ylims_h[2] - ylims_h[1])], color = 1, colormap = :tab10, colorrange = (1, 10), marker='↓', markersize=15)
-    elseif r > ylims_h[2]
-        scatter!(axh, [target[i]], [ylims_h[2] - 0.1 * (ylims_h[2] - ylims_h[1])], color = 1, colormap = :tab10, colorrange = (1, 10), marker='↑', markersize=15)
+if n_params == 3
+
+    res_h = h_means .- h_targets
+    figh = Figure()
+    axh = Axis(figh[1,1], title=title, xlabel=xlabel, ylabel=L"(reco - target) $b_h$", yticks=-0.1:0.05:0.25)
+    ylims!(axh, ylims_h...)
+    lines!(axh, target, zeros(length(target)), color = 4, colormap = :tab10, colorrange = (1, 10))
+    errorbars!(axh, target, (res_h), (res_h.-h_hpd[:, 1], h_hpd[:, 2].-res_h), color=:black, whiskerwidth=6)
+    scatter!(axh, target, (res_h), color = 1, colormap = :tab10, colorrange = (1, 10), marker=Circle)
+    #axislegend(axh, position=legend_position[2], padding=1)
+    for (i, r) in enumerate(res_h)
+        if r < ylims_h[1]
+            scatter!(axh, [target[i]], [ylims_h[1] + 0.1 * (ylims_h[2] - ylims_h[1])], color = 1, colormap = :tab10, colorrange = (1, 10), marker='↓', markersize=15)
+        elseif r > ylims_h[2]
+            scatter!(axh, [target[i]], [ylims_h[2] - 0.1 * (ylims_h[2] - ylims_h[1])], color = 1, colormap = :tab10, colorrange = (1, 10), marker='↑', markersize=15)
+        end
     end
 end
 
@@ -210,7 +226,9 @@ for (i, r) in enumerate(nrmse_vals)
 end
 
 println("Store at $(experiment)")
-save(joinpath(experiment, "mu_means_mcse_$(extension)_makie_nolegend.pdf"), figm; pt_per_unit)
-save(joinpath(experiment, "s2_means_mcse_$(extension)_makie_nolegend.pdf"), figs; pt_per_unit)
-save(joinpath(experiment, "h_means_mcse_$(extension)_makie_nolegend.pdf"), figh; pt_per_unit)
+save(joinpath(experiment, "mu_means_hpd_$(extension)_makie_nolegend.pdf"), figm; pt_per_unit)
+save(joinpath(experiment, "s2_means_hpd_$(extension)_makie_nolegend.pdf"), figs; pt_per_unit)
+if n_params == 3
+    save(joinpath(experiment, "h_means_hpd_$(extension)_makie_nolegend.pdf"), figh; pt_per_unit)
+end
 save(joinpath(experiment, "nrmse_$(extension)_makie_nolegend.pdf"), fignrmse; pt_per_unit)
