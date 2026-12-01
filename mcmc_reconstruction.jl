@@ -94,7 +94,8 @@ println("Storing results in: $target_dir")
 # Setup the forward model, likelihood, prior and proposal for MCMC sampling   #
 ###############################################################################
 
-@everywhere forward_model(params) = simulation(params, $sim_config, $obs_data)
+@everywhere const solver = swe_solver($sim_config)
+@everywhere forward_model(params) = simulation(params, solver, $obs_data)
 
 # define likelihood distribution
 likelihood_σ = mcmc_config.likelihood_σ
@@ -102,6 +103,10 @@ if likelihood_σ == 0.0
     flat_signal = forward_model(zeros(mcmc_config.dim))
     likelihood_σ = vec(std(obs_data.H .- flat_signal, dims=1)) # set to std of flat signal residuals
     println("Calculated likelihood std from flat signal residuals: $(likelihood_σ)")
+end
+if !obs_config.real_data
+    likelihood_σ = vec(obs_data.noise_std)
+    println("Using $(likelihood_σ) std for Likelihood distribution.")
 end
 
 println("Using $(likelihood_σ) std for Likelihood distribution.")
@@ -166,10 +171,34 @@ end
 ###############################################################################
 # Run parallel MCMC sampling                                                  #
 ###############################################################################
+@everywhere using PyCall
+
+@everywhere function describe_error(e, bt)
+    msg = sprint(showerror, e, bt)
+    if e isa PyCall.PyError
+        try
+            tbmod = pyimport("traceback")
+            lines = tbmod.format_exception(e.T, e.val, e.traceback)
+            msg *= "\n--- Python traceback ---\n" * join(lines, "")
+        catch
+            msg *= "\n(could not format Python traceback)"
+        end
+    end
+    return msg
+end
 
 println("Start $(mcmc_config.n_chains) chains with $(mcmc_config.n) samples: \n#############################" )
 chain = pmap(1:mcmc_config.n_chains) do i
-    sample_chain(model, mcmc_config, init_θ[i], burn_in=mcmc_config.burn_in)
+    try
+        Random.seed!(1910 + i) # ensure different seed for each chain
+        sample_chain(model, mcmc_config, init_θ[i], burn_in=mcmc_config.burn_in)
+    catch e
+        msg = describe_error(e, catch_backtrace())
+        open("chain_$(i)_error_worker$(myid()).log", "w") do io
+            println(io, msg)
+        end
+        error("Chain $i failed on worker $(myid()):\n$msg")   # plain ErrorException: serializable
+    end
 end
 println("Chains finished \n#############################" )
 

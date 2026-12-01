@@ -23,8 +23,6 @@ using ProgressMeter
 
 using Random
 
-Random.seed!(1910)
-
 ENV["GKSwstype"]="nul"
 
 ###############################################################################
@@ -47,7 +45,9 @@ prior_settings = mcmc_config.prior
 proposal_settings = mcmc_config.proposal
 io_config = config.io_settings
 
-
+seed = get(toml_config["sampler"], "seed", 1910) # each chain takes different steps
+Random.seed!(seed)
+println("Random seed: $(seed)")
 
 println("##############################\nLoad experiment data")
 
@@ -104,6 +104,10 @@ if likelihood_σ == 0.0
     likelihood_σ = vec(std(obs_data.H .- flat_signal, dims=1)) # set to std of flat signal residuals
     println("Calculated likelihood std from flat signal residuals: $(likelihood_σ)")
 end
+if !obs_config.real_data
+    likelihood_σ = vec(obs_data.noise_std)
+    println("Using $(likelihood_σ) std for Likelihood distribution.")
+end
 
 println("Using $(likelihood_σ) std for Likelihood distribution.")
 likelihood_dist = MvNormal(zeros(size(likelihood_σ)), PDiagMat(likelihood_σ.^2))
@@ -128,14 +132,22 @@ if proposal_settings.kernel == "smooth"
 end
 
 proposal = RandomWalkProposal(mcmc_config.γ, proposal_kernel)
-
+fixed = [1, mcmc_config.dim]  # mask fixed parameters (first and last)
+proposal = MaskedProposal(proposal, fixed)  # mask fixed parameters
 if lowercase(proposal_settings.type) == "pcn"
-    proposal_kernel = Matrix{Float64}(I, mcmc_config.dim, mcmc_config.dim)
-    proposal = pCNProposal(mcmc_config.γ[1], PDMat(proposal_kernel))
+    if "smooth" in lowercase.(prior_settings.type)
+        C_pcn   = MvNormal(SqExpMvNormal(mcmc_config.dim, prior_settings.lengthscale, prior_settings.var)).Σ
+        pcn_ref = "smooth prior (lengthscale = $(prior_settings.lengthscale), var = $(prior_settings.var))"
+    else
+        @warn "pCN without a Gaussian (smooth) prior: using the proposal kernel as reference covariance; valid, but less efficient"
+        C_pcn   = PDMat(Symmetric(Matrix(proposal_kernel)))
+        pcn_ref = "proposal kernel ($(proposal_settings.kernel), lengthscale = $(proposal_settings.lengthscale), var = $(proposal_settings.var))"
+    end
+    proposal = MaskedProposal(pCNProposal(mcmc_config.γ[1], C_pcn), fixed)
+    toml_config["sampler"]["pcn_reference"] = pcn_ref
+    println("pCN reference covariance: $(pcn_ref)")
 end
 println("Using proposal: $(proposal_settings.type)")
-# add newly calculated information to config
-toml_config["sampler"]["likelihood_var"] = likelihood_σ
 
 # Deprecated: (Now directly specified in config file by user)
 # toml_config["sampler"]["prior"] = "$prior_dist"
@@ -148,20 +160,27 @@ model = MCMCModel(pos, forward_model, obs_data, proposal)
 
 # Define initial parameters
 init_θ = mcmc_config.initial_θ
+xs = collect(range(sim_config.xbounds[1], sim_config.xbounds[2], length=mcmc_config.dim))
 if isempty(init_θ)
-    init_θ = [zeros(mcmc_config.dim) for i in 1:mcmc_config.n_chains]
-    if mcmc_config.dim > 5
-        init_prop = prior_dist[findfirst(x-> typeof(x) <: MvNormal, prior_dist)]
-        for i in 2:mcmc_config.n_chains
-            init_θ[i] = rand(init_prop)
-        end
-    end
-    toml_config["sampler"]["init"] = init_θ
-    xs = collect(range(sim_config.xbounds[1], sim_config.xbounds[2], length=mcmc_config.dim))
-    global inip = plot(xs, init_θ)
-
+    #init_θ = [zeros(mcmc_config.dim) for i in 1:mcmc_config.n_chains]
+    pr       = toml_config["sampler"]["prior"]
+    G        = MvNormal(SqExpMvNormal(mcmc_config.dim, Int(pr["lengthscale"]), pr["var"]))   # smooth (Gaussian) prior part
+    init_rng = MersenneTwister(get(toml_config["sampler"], "init_seed", seed))
+    init_θ   = [rand(init_rng, G) for _ in 1:mcmc_config.n_chains]
 end
+all(length.(init_θ) .== mcmc_config.dim) || error("initial states must have length $(mcmc_config.dim)")
 
+# fix boundary parameters to zero
+foreach(θ -> θ[fixed] .= 0, init_θ)
+toml_config["sampler"]["init"] = init_θ
+
+toml_config["sampler"]["mask_fixed"] = fixed
+toml_config["run_info"] = Dict("git_commit" => readchomp(`git rev-parse --short HEAD`),
+                               "uncommitted_changes" => !isempty(readchomp(`git status --porcelain`)),
+                               "julia_version" => string(VERSION), "date" => string(now()),
+                               "script" => basename(@__FILE__))
+
+inip = plot(xs, init_θ, label=permutedims(["chain $(i)" for i in eachindex(init_θ)]), xlabel="x [m]", ylabel="b [m]")
 println("#############################")
 
 println("Start $(mcmc_config.n_chains) chains with $(mcmc_config.n) samples: \n#############################" )
@@ -169,10 +188,21 @@ println("Start $(mcmc_config.n_chains) chains with $(mcmc_config.n) samples: \n#
 ###############################################################################
 # Run the MCMC sampling                                                       #
 ###############################################################################
+ckpt_every = get(toml_config["output"], "checkpoint_every", 500)
+ckpt_dir   = joinpath(toml_config["output"]["path"], "checkpoints")
+mkpath(ckpt_dir)
+run_tag    = splitext(basename(config_file))[1]            # unique per array job (one config each)
 
 chains = []
 for i in 1:mcmc_config.n_chains
-    chain = sample_chain(model, mcmc_config, init_θ[i], verbose=true, logging=Progress(mcmc_config.n))
+    ckpt_file = joinpath(ckpt_dir, "$(run_tag)_chain_$(i).jls")
+    function write_ckpt(iter, ch)
+        tmp = ckpt_file * ".tmp"
+        serialize(tmp, Matrix(ch))                         # write to a temporary file first,
+        mv(tmp, ckpt_file; force=true)                     # then replace: never a half-written checkpoint
+    end
+    chain = sample_chain(model, mcmc_config, init_θ[i], verbose=true, logging=Progress(mcmc_config.n),
+                         callback_every=ckpt_every, callback=write_ckpt)
     push!(chains, chain)
 end
 

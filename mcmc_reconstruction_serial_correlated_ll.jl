@@ -60,7 +60,7 @@ println("##############################\nLoad experiment data")
 
 if obs_config.real_data
     obs_data = load_observation(obs_config.path, sim_config.tstart, sim_config.tinterval,
-    sensor_id  = obs_config.sensor_id, noise_var=obs_config.noise_var)
+    sensor_id  = obs_config.sensor_id, noise_std=obs_config.noise_var)
     exp_type = "heat_tests"
     if occursin("mean", obs_config.path)
         exp_type = "heat_tests/mean_tests"
@@ -83,7 +83,7 @@ target_dir = joinpath(io_config.output_dir,
                       "prior-"*join(prior_settings.type,"-"),
                       "proposal-"*proposal_settings.type * "-" * proposal_settings.kernel,
                       "stepsize-"*join(string.(mcmc_config.γ),"-"),
-                      "$(Dates.format(now(), "Y-mm-dd-HH-MM-SS"))_$(exp_name)_$(config_tag)_$(job_tag)")
+                      "$(Dates.format(now(), "Y-mm-dd-HH-MM-SS"))_$(exp_name)_$(config_tag)$(job_tag)")
 isdir(target_dir) && error("result directory exists: $(target_dir)")
 println("Storing results in: $target_dir")
 
@@ -160,8 +160,17 @@ proposal = RandomWalkProposal(mcmc_config.γ, proposal_kernel)
 fixed = [1, mcmc_config.dim]  # mask fixed parameters (first and last)
 proposal = MaskedProposal(proposal, fixed)  # mask fixed parameters
 if lowercase(proposal_settings.type) == "pcn"
-    proposal_kernel = Matrix{Float64}(I, mcmc_config.dim, mcmc_config.dim)
-    proposal = pCNProposal(mcmc_config.γ[1], PDMat(proposal_kernel))
+    if "smooth" in lowercase.(prior_settings.type)
+        C_pcn   = MvNormal(SqExpMvNormal(mcmc_config.dim, prior_settings.lengthscale, prior_settings.var)).Σ
+        pcn_ref = "smooth prior (lengthscale = $(prior_settings.lengthscale), var = $(prior_settings.var))"
+    else
+        @warn "pCN without a Gaussian (smooth) prior: using the proposal kernel as reference covariance; valid, but less efficient"
+        C_pcn   = PDMat(Symmetric(Matrix(proposal_kernel)))
+        pcn_ref = "proposal kernel ($(proposal_settings.kernel), lengthscale = $(proposal_settings.lengthscale), var = $(proposal_settings.var))"
+    end
+    proposal = MaskedProposal(pCNProposal(mcmc_config.γ[1], C_pcn), fixed)
+    toml_config["sampler"]["pcn_reference"] = pcn_ref
+    println("pCN reference covariance: $(pcn_ref)")
 end
 println("Using proposal: $(proposal_settings.type)")
 
@@ -193,7 +202,8 @@ toml_config["sampler"]["init"] = init_θ
 toml_config["sampler"]["mask_fixed"] = fixed
 toml_config["run_info"] = Dict("git_commit" => readchomp(`git rev-parse --short HEAD`),
                                "uncommitted_changes" => !isempty(readchomp(`git status --porcelain`)),
-                               "julia_version" => string(VERSION), "date" => string(now()))
+                               "julia_version" => string(VERSION), "date" => string(now()),
+                               "script" => basename(@__FILE__))
 
 inip = plot(xs, init_θ, label=permutedims(["chain $(i)" for i in eachindex(init_θ)]), xlabel="x [m]", ylabel="b [m]")
 println("#############################")
