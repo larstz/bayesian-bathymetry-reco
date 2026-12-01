@@ -12,6 +12,7 @@ module BathymetryReco
     using Statistics
     using TOML
     using ApproxFun
+    using Random
 
     swe = PyNULL()
 

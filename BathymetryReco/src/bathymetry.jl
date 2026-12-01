@@ -6,7 +6,7 @@ Compute the bathymetry at locations `x` given a Gaussian-shaped feature centered
 width `w` and height `h`.
 """
 function bathymetry(x::AbstractArray{T,1}, p::T, w::T = 1.0, h::T = 0.2) where {T<:Real}
-    return h * exp.(-1 / (2 * w + 1e-16) .* (x .- p) .^ 2)
+    return h * exp.(-1 / (2 * w^2 + 1e-16) .* (x .- p) .^ 2)
 end
 
 bathymetry(x::AbstractArray{T,1}, p₁::T, w₁::T, p₂::T, w₂::T) where {T<:Real} =

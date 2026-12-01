@@ -24,28 +24,28 @@ struct ObservationData
 end
 
 export add_noise!
-function add_noise!(observation::Array{Float64,2}, noise_var::Float64)
+function add_noise!(observation::Array{Float64,2}, noise_std::Float64)
     noise = zero(observation)
     # Maximum absolute displacement of sensor data
-    noise_level = vec(maximum(abs.(observation .- observation[1]), dims=1))
+    noise_level = vec(maximum(abs.(observation .- observation[1,:]'), dims=1))
 
     # percentage of absolute maximum displacement
-    noise_dist = MvNormal(zero(noise_level), Diagonal((noise_var.*noise_level)).^2)
+    noise_dist = MvNormal(zero(noise_level), Diagonal((noise_std.*noise_level)).^2)
     noise = rand(noise_dist, size(observation)[1])
     observation[:] = observation + noise'
     return observation
 end
 
 export get_perc_noise
-function get_perc_noise(observation::Array{Float64,2}, noise_var::Float64)
-    noise = zero(observation)
+function get_perc_noise(observation::Array{Float64,2}, noise_std::Float64; noise_seed::Int=1234)
+    rng = MersenneTwister(noise_seed)
     # Maximum absolute displacement of sensor data
-    noise_level = vec(maximum(abs.(observation .- observation[1]), dims=1))
+    noise_level = vec(maximum(abs.(observation .- observation[1,:]'), dims=1))
 
     # percentage of absolute maximum displacement
-    noise_dist = MvNormal(zero(noise_level), Diagonal((noise_var.*noise_level)).^2)
-    noise = rand(noise_dist, size(observation)[1])'
-    return noise
+    noise_dist = MvNormal(zero(noise_level), Diagonal((noise_std.*noise_level)).^2)
+    noise = rand(rng,noise_dist, size(observation)[1])'
+    return noise, noise_std.*noise_level
 end
 
 export load_toy_observation, load_observation
@@ -58,13 +58,13 @@ for adding noise and selecting specific sensors and sensor rates.
 
 # Arguments
 - `file_path::String`: Path to the file containing the simulated observation data
-- `noise_var::Float64`: Variance of the noise to be added to the observations
+- `noise_std::Float64`: Standard deviation of the noise to be added to the observations
 
 # Keywords
 - `sensor_id::Array{Int64}=[2, 3, 4]`: Array of sensor IDs to select from the data
 - `sensor_rate::Float64`: Rate at which sensors measure the observations (default is 0.001)
 """
-function load_toy_observation(file_path::String, noise_var::Float64=0.0; sensor_id::Array{Int64}=[2, 3, 4], sensor_rate::Float64=0.001)
+function load_toy_observation(file_path::String, noise_std::Float64=0.0; sensor_id::Array{Int64}=[2, 3, 4], sensor_rate::Float64=0.001)
     id2pos = [3.5, 5.5, 7.5]
     sensor_id = sensor_id .- 1 # convert to 1-based indexing (only Sensors 2, 3, 4 are stored in the file)
     file = joinpath(file_path, "jl_simulation_data.h5")
@@ -80,16 +80,15 @@ function load_toy_observation(file_path::String, noise_var::Float64=0.0; sensor_
         tid = findall(x->x in t_measured, t)
         observation_H = observation_H[tid, sensor_id]
         tstart = attrs(file)["tstart"]
-        noise = get_perc_noise(observation_H, noise_var)
+        noise, sigma = get_perc_noise(observation_H, noise_std)
         observation_H = observation_H + noise
-        noise_std = std(noise, dims=1)
         sensor_pos = id2pos[sensor_id]
-        return ObservationData(t_measured, sensor_pos, x, observation_H, tstart, noise_std),b
+        return ObservationData(t_measured, sensor_pos, x, observation_H, tstart, sigma),b
     end
 end
 
 """
-    load_observation(file_path::String, t_start::Float64, t_interval::Float64; sensor_id::Array{Int64}=[2, 3, 4], noise_var::Float64=0.0)
+    load_observation(file_path::String, t_start::Float64, t_interval::Float64; sensor_id::Array{Int64}=[2, 3, 4], noise_std::Float64=0.0)
 
 Load real observation data into an `ObservationData` struct from a file, with options for
 adding noise and selecting specific sensors.
@@ -101,9 +100,9 @@ adding noise and selecting specific sensors.
 
 # Keywords
 - `sensor_id::Array{Int64}=[2, 3, 4]`: Array of sensor IDs to select from the data
-- `noise_var::Float64`: Variance of the noise to be added to the observations
+- `noise_std::Float64`: Standard deviation of the noise to be added to the observations
 """
-function load_observation(file_path::String, t_start::Float64, t_interval::Float64; sensor_id::Array{Int64}=[2, 3, 4], noise_var::Float64=0.0)
+function load_observation(file_path::String, t_start::Float64, t_interval::Float64; sensor_id::Array{Int64}=[2, 3, 4], noise_std::Float64=0.0)
     measurement = CSV.read(file_path, DataFrame)
     id2pos = [3.5, 5.5, 7.5]
     sensor_id = sensor_id .- 1 # convert to 1-based indexing
@@ -111,7 +110,7 @@ function load_observation(file_path::String, t_start::Float64, t_interval::Float
     # get noise information
     baseline_id = measurement.Time.<t_start
     base_measurement = Matrix(measurement[baseline_id,r"Sensor[2-4]"])./100 #convert cm to m
-    noise_std = std(base_measurement, dims=1)
+    base_noise = std(base_measurement, dims=1)
 
     # extract relevant measurement data
     obs_id = t_start.<=measurement.Time.<=t_start+t_interval
@@ -121,12 +120,13 @@ function load_observation(file_path::String, t_start::Float64, t_interval::Float
     observation_H = observation_H[:, sensor_id] # select only the relevant sensors
 
     # add noise
-    if noise_var > 0.0
-        noise = get_perc_noise(observation_H, noise_var)
+    if noise_std > 0.0
+        noise = get_perc_noise(observation_H, noise_std)
         observation_H = observation_H + noise
+        base_noise = noise_std.*vec(maximum(abs.(observation_H .- observation_H[1,:]'), dims=1))
     end
 
-    return ObservationData(t, sensor_pos, [0.], observation_H, t_start, noise_std)
+    return ObservationData(t, sensor_pos, [0.], observation_H, t_start, base_noise)
 end
 
 export SimulationSetup
