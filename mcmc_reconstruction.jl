@@ -15,15 +15,18 @@ addprocs(7)
 
 using Dates
 using TOML
-using Serialization
 using Plots
 using PDMats
 using LinearAlgebra
+using StatsBase
+using LsqFit
+using FFTW
 
 @everywhere begin
     using Distributions
     using BathymetryReco
     using Random
+    using Serialization
 
     Random.seed!(1910)
 end
@@ -56,7 +59,7 @@ io_config = config.io_settings
 
 if obs_config.real_data
     obs_data = load_observation(obs_config.path, sim_config.tstart, sim_config.tinterval,
-    sensor_id  = obs_config.sensor_id, noise_var=obs_config.noise_var)
+    sensor_id  = obs_config.sensor_id, noise_std=obs_config.noise_var)
     exp_type = "heat_tests"
     if occursin("mean", obs_config.path)
         exp_type = "heat_tests/mean_tests"
@@ -85,8 +88,7 @@ target_dir = joinpath(io_config.output_dir,
                       "prior-"*join(prior_settings.type,"-"),
                       "proposal-"*proposal_settings.type * "-" * proposal_settings.kernel,
                       "stepsize-"*join(string.(mcmc_config.γ),"-"),
-                      "$(Dates.format(now(), "Y-mm-dd-HH-MM-SS"))",
-                      "$(exp_name)")
+                      "$(Dates.format(now(), "Y-mm-dd-HH-MM-SS"))_$(exp_name)")
 
 println("Storing results in: $target_dir")
 
@@ -97,20 +99,78 @@ println("Storing results in: $target_dir")
 @everywhere const solver = swe_solver($sim_config)
 @everywhere forward_model(params) = simulation(params, solver, $obs_data)
 
+if obs_config.real_data
+    println("Using correlated likelihood for real data")
+
+    @everywhere forward_model_uncorrelated(params) = simulation(params, solver, $obs_data, correlated=false)
+    @everywhere forward_model_correlated(params) = simulation(params, solver, $obs_data, correlated=true)
+    @everywhere forward_model(params) = forward_model_correlated(params)
+else
+    println("Using uncorrelated likelihood for synthetic data")
+end
+
+
 # define likelihood distribution
 likelihood_σ = mcmc_config.likelihood_σ
-if likelihood_σ == 0.0
-    flat_signal = forward_model(zeros(mcmc_config.dim))
-    likelihood_σ = vec(std(obs_data.H .- flat_signal, dims=1)) # set to std of flat signal residuals
+if likelihood_σ == 0.0 && obs_config.real_data
+    flat_signal = forward_model_uncorrelated(zeros(mcmc_config.dim))
+    residual = obs_data.H .- flat_signal
+    likelihood_σ = vec(std(residual, dims=1)) # set to std of flat signal residuals
+    spatial_cov_mat = cov(residual)
+    timesteps = length(obs_data.t)
+
+    acf = autocor(residual, 0:timesteps-1)
+    # estimate dominant frequency of the residual signal for correlation fit initial guess
+    Rf = fft(residual )#.- mean(residual))
+    Sf = abs.(Rf).^2
+
+    # positive frequencies only
+    idx = 1:div(timesteps,2)
+
+    max_fr_id = argmax(Sf[idx, :], dims=1)
+
+    freqs = fftfreq(timesteps, 1/sim_config.timestep)
+    fr = [freqs[idx[id_max[1]]] for id_max in max_fr_id]
+
+    # kernel model for time correlation
+    # damped oscillation model
+    damped_oscillation(τ, p) = exp.(-abs.(τ)./p[1]) .* cos.(2π*p[2].*τ)
+
+    p0 = [2.0, mean(fr)] # initial guess for parameters
+
+    p_mean = zeros(length(p0))
+
+    # fit the model to each column of the autocorrelation function
+    for r in eachcol(acf)
+        p_fit = curve_fit(damped_oscillation, obs_data.t, r, p0)
+        println("Fitted parameters for residual: $(p_fit.param)")
+        global p_mean += p_fit.param
+    end
+
+    p_mean = p_mean ./ size(residual, 2)
+
+    C_temporal = damped_oscillation(obs_data.t .- obs_data.t', p_mean)
+    C_spatial = spatial_cov_mat
+
+    C_total = kron(C_spatial, C_temporal)
+
+    residual = vec(residual)
+    likelihood_dist = MvNormal(zeros(length(residual)), PDMat(C_total))
+
+    toml_config["sampler"]["likelihood_corr_time"] = p_mean[1]
+    toml_config["sampler"]["likelihood_corr_freq"] = p_mean[2]
+    toml_config["sampler"]["likelihood_spatial_cov"] = [C_spatial[i, :] for i in 1:size(C_spatial, 1)]
+
     println("Calculated likelihood std from flat signal residuals: $(likelihood_σ)")
 end
 if !obs_config.real_data
     likelihood_σ = vec(obs_data.noise_std)
+    likelihood_dist = MvNormal(zeros(size(likelihood_σ)), PDiagMat(likelihood_σ.^2))
+
     println("Using $(likelihood_σ) std for Likelihood distribution.")
 end
 
 println("Using $(likelihood_σ) std for Likelihood distribution.")
-likelihood_dist = MvNormal(zeros(size(likelihood_σ)), PDiagMat(likelihood_σ.^2))
 
 # define prior distributions
 prior_dist = Vector{Distribution}()
@@ -200,6 +260,8 @@ chain = pmap(1:mcmc_config.n_chains) do i
         error("Chain $i failed on worker $(myid()):\n$msg")   # plain ErrorException: serializable
     end
 end
+failed = findall(isnothing, chain)
+isempty(failed) || @warn "chains $(failed) failed; see the error logs in $target_dir"
 println("Chains finished \n#############################" )
 
 ###############################################################################
