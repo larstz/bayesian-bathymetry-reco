@@ -237,9 +237,23 @@ println("Start $(mcmc_config.n_chains) chains with $(mcmc_config.n) samples: \n#
 @assert length(forward_model(zeros(dim))) == Nt * S
 println("init amplitude: ", maximum(abs, reduce(hcat, init_θ)), " m")
 
-chains = []
+ckpt_every = get(toml_config["output"], "checkpoint_every", 5000)
+ckpt_dir   = joinpath(toml_config["output"]["path"], "checkpoints")
+mkpath(ckpt_dir)
+run_tag    = splitext(basename(config_file))[1]            # unique per array job (one config each)
+toml_config["sampler"]["run_tag"] = run_tag
+
+open(joinpath(ckpt_dir, "$(run_tag)_config.toml"), "w") do io; TOML.print(io, toml_config); end
+
 for i in 1:mcmc_config.n_chains
-    chain = sample_chain(model, mcmc_config, init_θ[i], verbose=true, logging=Progress(mcmc_config.n))
+    ckpt_file = joinpath(ckpt_dir, "$(run_tag)_chain_$(i).jls")
+    function write_ckpt(iter, ch)
+        tmp = ckpt_file * ".tmp"
+        serialize(tmp, Matrix(ch))                         # write to a temporary file first,
+        mv(tmp, ckpt_file; force=true)                     # then replace: never a half-written checkpoint
+    end
+    chain = sample_chain(model, mcmc_config, init_θ[i], verbose=true, logging=Progress(mcmc_config.n),
+                         callback_every=ckpt_every, callback=write_ckpt)
     push!(chains, chain)
 end
 
