@@ -38,6 +38,15 @@ function cfgget(cf, keys...; default=nothing)
     return v
 end
 
+# pointwise 95 % HPD of the columns of X (n draws × k quantities)
+function hpd_cols(X; alpha=0.05)
+    k = size(X, 2)
+    names = [Symbol("q_$j") for j in 1:k]
+    h = hpd(Chains(reshape(X, size(X, 1), k, 1), names); alpha=alpha).nt
+    idx = Dict(p => i for (i, p) in enumerate(h.parameters))
+    return [h.lower[idx[p]] for p in names], [h.upper[idx[p]] for p in names]
+end
+
 ###############################################################################
 # Load chains (one run directory per seed, sorted by seed)                    #
 ###############################################################################
@@ -185,14 +194,15 @@ quantities = [[metric_names[i] => M[:, i, :] for i in cont];
               "log posterior"  => hcat([s[:, d+1] for s in post]...);
               "log likelihood" => hcat([s[:, d+2] for s in post]...)]
 
-diag_df = DataFrame(quantity=String[], mean=Float64[], sd=Float64[], q025=Float64[], q975=Float64[],
+diag_df = DataFrame(quantity=String[], mean=Float64[], sd=Float64[], hpd_lo=Float64[], hpd_hi=Float64[],
                     rhat=Float64[], ess_bulk=Float64[], ess_tail=Float64[], mcse=Float64[],
                     tau=Float64[], chain_mean_spread_over_sd=Float64[])
 for (name, F) in quantities
     v  = vec(F)
     r, eb, et, mc = diagnostics(F)
     cm = vec(mean(F, dims=1))
-    push!(diag_df, (name, mean(v), std(v), quantile(v, 0.025), quantile(v, 0.975),
+    lo, hi = hpd_cols(reshape(v, :, 1))
+    push!(diag_df, (name, mean(v), std(v), lo[1], hi[1],
                     r, eb, et, mc, m * N / eb, (maximum(cm) - minimum(cm)) / std(v)))
 end
 CSV.write(joinpath(out, "metric_diagnostics.csv"), diag_df)
@@ -206,67 +216,18 @@ display(diag_df)
 XP     = M[:, 6, :]
 at_pk  = vec(mean(XP .== xs[peak_node], dims=1))
 near   = vec(mean(abs.(XP .- xs[peak_node]) .<= 1.01 * (xs[2] - xs[1]), dims=1))
-down   = vec(mean(XP .>= s_first, dims=1))
-switch = [count((XP[2:end, c] .>= s_first) .!= (XP[1:end-1, c] .>= s_first)) for c in 1:m]
 
-loc_df = DataFrame(event=["maximum at true node", "maximum at true node ± 1", "maximum downstream of first sensor"],
-                   pooled=[mean(at_pk), mean(near), mean(down)],
-                   se=[std(at_pk), std(near), std(down)] ./ sqrt(m),
-                   chain_min=[minimum(at_pk), minimum(near), minimum(down)],
-                   chain_max=[maximum(at_pk), maximum(near), maximum(down)])
+loc_df = DataFrame(event=["maximum at true node", "maximum at true node ± 1"],
+                   pooled=[mean(at_pk), mean(near)],
+                   se=[std(at_pk), std(near)] ./ sqrt(m),
+                   chain_min=[minimum(at_pk), minimum(near)],
+                   chain_max=[maximum(at_pk), maximum(near)])
 for c in 1:m
-    loc_df[!, Symbol(chainlbl[c])] = [at_pk[c], near[c], down[c]]
+    loc_df[!, Symbol(chainlbl[c])] = [at_pk[c], near[c]]
 end
 CSV.write(joinpath(out, "max_location.csv"), loc_df)
 println("\n(C) Location of the maximum (se over chains):")
 display(loc_df[:, 1:5])
-for c in 1:m
-    println(chainlbl[c], ": ", switch[c], " switches of the maximum across the first sensor")
-end
-
-###############################################################################
-# (D) Mode-conditional results: split by the side of the first sensor on      #
-#     which the maximum of each draw lies (defined without the truth)         #
-###############################################################################
-side_down = XP .>= s_first                                        # N × m
-up_reg    = (xs .> xs[1]) .& (xs .< s_first)
-down_reg  = (xs .>= s_first) .& (xs .< xs[end])
-
-mode_df = DataFrame(mode=String[], weight=Float64[], se=Float64[], chain_min=Float64[], chain_max=Float64[],
-                    chains_visiting=Int[], n_draws=Int[], secondary_max_mm=Float64[])
-mode_res = Dict{String,Any}()
-for (name, mask) in ("maximum downstream of first sensor" => side_down,
-                     "maximum upstream of first sensor"   => .!side_down)
-    w = vec(mean(mask, dims=1))                                   # weight per chain
-    S = reduce(vcat, [post[c][mask[:, c], 1:d] for c in 1:m])     # pooled draws of this mode
-    n = size(S, 1)
-    n == 0 && continue
-    other = name == "maximum downstream of first sensor" ? up_reg : down_reg
-    sec   = mean(maximum(S[:, other], dims=2))                    # mean height of the largest bump on the other side
-    push!(mode_df, (name, mean(w), std(w) / sqrt(m), minimum(w), maximum(w), count(w .> 0.01), n, 1000sec))
-    n >= 100 || continue                                          # too few draws for summaries
-    μ  = vec(mean(S, dims=1))
-    md = vec(median(S, dims=1))
-    lo = [quantile(S[:, j], 0.025) for j in 1:d]
-    hi = [quantile(S[:, j], 0.975) for j in 1:d]
-    mode_res[name] = (weight=mean(w), μ=μ, md=md, lo=lo, hi=hi, met_mean=metrics(μ), met_median=metrics(md))
-end
-CSV.write(joinpath(out, "modes.csv"), mode_df)
-println("\n(D) Modes by side of the maximum (weights: mean over chains, se = sd/√$m;",
-        " secondary_max = mean height of the largest bump on the other side):")
-display(mode_df)
-
-modemet_df = DataFrame(metric=metric_names, truth=truth_vals)
-for (name, r) in mode_res
-    short = startswith(name, "maximum downstream") ? "downstream" : "upstream"
-    modemet_df[!, Symbol("$(short)_mean")]   = r.met_mean
-    modemet_df[!, Symbol("$(short)_median")] = r.met_median
-end
-CSV.write(joinpath(out, "metrics_by_mode.csv"), modemet_df)
-println("Metrics of the mode-conditional mean and median reconstruction:")
-display(modemet_df)
-any(mode_df.chains_visiting .== 1) &&
-    @warn "a mode is visited by only one chain (> 1 % of its draws): its weight is not determined"
 
 ###############################################################################
 # (E) Region split check: posterior sd per node, optionally against a         #
@@ -330,32 +291,13 @@ if show_plots
         plot!(pk, xs, [mean(XP[:, c] .== x) for x in xs], label=chainlbl[c])
     end
     vline!(pk, [xs[peak_node]], color=:black, linestyle=:dash, label="truth")
-    vline!(pk, [s_first], color=:gray, linestyle=:dot, label="first sensor")
     sv(pk, "max_location")
-
-    # mode-conditional reconstruction (class mean, central 95 % interval of the draws in the class)
-    pm = plot(xs, exact_b, color=:black, label="Exact bathymetry",
-              xlabel=L"x \ [\mathrm{m}]", ylabel=L"b(x) \ [\mathrm{m}]", legend=:topright)
-    for (name, short) in (("maximum downstream of first sensor", "downstream"),
-                          ("maximum upstream of first sensor", "upstream"))
-        haskey(mode_res, name) || continue
-        r = mode_res[name]
-        plot!(pm, xs, r.μ, ribbon=(r.μ .- r.lo, r.hi .- r.μ), fillalpha=0.25,
-              label="maximum $(short) of first sensor ($(round(100r.weight; digits=0)) %)")
-    end
-    scatter!(pm, sensors, zeros(length(sensors)), label="Sensor locations", color=:black, markersize=6, marker=:star5)
-    sv(pm, "bathy_by_mode")
 
     # posterior sd per node (and ratio to the prior-only run, if given)
     psd = plot(xs, 1000 .* post_sd, xlabel=L"x \ [\mathrm{m}]", ylabel="sd [mm]", label="posterior")
     hasproperty(sd_df, :prior_sd) && plot!(psd, xs, 1000 .* sd_df.prior_sd, label="prior only")
     vline!(psd, [X_SPLIT], color=:gray, linestyle=:dash, label="x = $X_SPLIT m")
     scatter!(psd, sensors, zeros(length(sensors)), label="Sensor locations", color=:black, markersize=6, marker=:star5)
-    # per mode sd
-    for (name, mask) in ("downstream" => side_down, "upstream" => .!side_down)
-        S = reduce(vcat, [post[c][mask[:, c], 1:d] for c in 1:m])
-        plot!(psd, xs, 1000 .* vec(std(S, dims=1)), label="sd, maximum $name")
-    end
     sv(psd, "posterior_sd")
     if hasproperty(sd_df, :ratio)
         prt = plot(xs[2:end-1], sd_df.ratio[2:end-1], xlabel=L"x \ [\mathrm{m}]", ylabel="posterior sd / prior sd", label="")
@@ -393,12 +335,12 @@ if discretization_analysis
     Ct = exp.(-abs.(obs_data.t .- obs_data.t') ./ lk["ell"]) .* cos.(2π * lk["f"] .* (obs_data.t .- obs_data.t'))
     lik = MvNormal(zeros(length(H_obs)), PDMat(Matrix(Symmetric(kron(Cs, Ct)))))
 
-    # test draws: evenly spaced within each mode (same mode definition as section D)
+    # test draws: evenly spaced over all post-burn-in draws
     n_test = 50
     disc_df = DataFrame(mode=String[], chain=Int[], iter=Int[], dll=Float64[], ll_coarse=Float64[],
                         ll_stored=Float64[], rms_dF_mm=Float64[])
     disc_b  = Dict{String,Vector{Vector{Float64}}}()
-    for (name, mask) in ("downstream" => side_down, "upstream" => .!side_down)
+    for (name, mask) in ("all" => trues(N, m),)
         idx = [(c, i) for c in 1:m for i in 1:N if mask[i, c]]
         isempty(idx) && continue
         sel = idx[unique(round.(Int, range(1, length(idx), length=min(n_test, length(idx)))))]
@@ -420,17 +362,13 @@ if discretization_analysis
     println("max |ll_coarse - ll_stored| = ", maximum(abs.(disc_df.ll_coarse .- disc_df.ll_stored)),
             "  (should be ≈ 0, otherwise the rebuilt likelihood differs from the run's)")
 
-    # per mode: shift of the log-likelihood under the fine solver
+    # shift of the log-likelihood under the fine solver
     summ = combine(groupby(disc_df, :mode), nrow => :n, :dll => mean => :mean_dll, :dll => std => :sd_dll,
                 :dll => minimum => :min_dll, :dll => maximum => :max_dll, :rms_dF_mm => mean => :mean_rms_dF_mm; threads=false)
     display(summ)
-    if nrow(summ) == 2
-        g = summ.mean_dll[summ.mode .== "downstream"][1] - summ.mean_dll[summ.mode .== "upstream"][1]
-        println("change of the mean log-likelihood gap (downstream − upstream) under nx = 128: ", round(g; digits=1))
-    end
     println("posterior sd of the log-likelihood (pooled, for scale): ", round(std(vcat([s[:, d+2] for s in post]...)); digits=2))
 
-    # which features does the fine solver reward? (within each mode)
+    # which features does the fine solver reward?
     if show_plots
         cp = plot(xlabel=L"x \ [\mathrm{m}]", ylabel=L"\mathrm{cor}(\Delta\ell, b(x))", legend=:bottomright)
         for (name, bs) in disc_b
