@@ -245,6 +245,7 @@ toml_config["sampler"]["run_tag"] = run_tag
 
 open(joinpath(ckpt_dir, "$(run_tag)_config.toml"), "w") do io; TOML.print(io, toml_config); end
 
+chains = []
 for i in 1:mcmc_config.n_chains
     ckpt_file = joinpath(ckpt_dir, "$(run_tag)_chain_$(i).jls")
     function write_ckpt(iter, ch)
