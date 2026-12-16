@@ -114,52 +114,34 @@ end
 likelihood_σ = mcmc_config.likelihood_σ
 if likelihood_σ == 0.0 && obs_config.real_data
     flat_signal = forward_model_uncorrelated(zeros(mcmc_config.dim))
-    residual = obs_data.H .- flat_signal
-    likelihood_σ = vec(std(residual, dims=1)) # set to std of flat signal residuals
-    spatial_cov_mat = cov(residual)
-    timesteps = length(obs_data.t)
+    residual    = obs_data.H .- flat_signal
+    timesteps   = length(obs_data.t)
+    dt          = obs_data.t[2] - obs_data.t[1]
 
-    acf = autocor(residual, 0:timesteps-1)
-    # estimate dominant frequency of the residual signal for correlation fit initial guess
-    Rf = fft(residual )#.- mean(residual))
-    Sf = abs.(Rf).^2
+    C_spatial   = cov(residual)                                   # variance per sensor + covariance between sensors
+    likelihood_σ = sqrt.(diag(C_spatial))
 
-    # positive frequencies only
-    idx = 1:div(timesteps,2)
+    # temporal correlation: damped oscillation, fitted jointly to all sensors up to ~one wave period
+    maxlag = min(300, timesteps ÷ 3)
+    lags   = collect(0:maxlag) .* dt
+    acf    = autocor(residual, 0:maxlag)                          # (maxlag+1) × sensors
 
-    max_fr_id = argmax(Sf[idx, :], dims=1)
+    Sf  = abs.(fft(residual, 1)) .^ 2                             # initial guess: dominant frequency
+    idx = 2:div(timesteps, 2)
+    fr  = fftfreq(timesteps, 1 / dt)[idx][[argmax(Sf[idx, i]) for i in axes(Sf, 2)]]
+    p0  = [1.0, mean(fr)]
 
-    freqs = fftfreq(timesteps, 1/sim_config.timestep)
-    fr = [freqs[idx[id_max[1]]] for id_max in max_fr_id]
+    damped_oscillation(τ, p) = exp.(-abs.(τ) ./ p[1]) .* cos.(2π * p[2] .* τ)
+    p_fit = curve_fit(damped_oscillation, repeat(lags, size(acf, 2)), vec(acf), p0).param
+    println("temporal kernel: ℓ = $(p_fit[1]) s, f = $(p_fit[2]) Hz")
 
-    # kernel model for time correlation
-    # damped oscillation model
-    damped_oscillation(τ, p) = exp.(-abs.(τ)./p[1]) .* cos.(2π*p[2].*τ)
-
-    p0 = [2.0, mean(fr)] # initial guess for parameters
-
-    p_mean = zeros(length(p0))
-
-    # fit the model to each column of the autocorrelation function
-    for r in eachcol(acf)
-        p_fit = curve_fit(damped_oscillation, obs_data.t, r, p0)
-        println("Fitted parameters for residual: $(p_fit.param)")
-        global p_mean += p_fit.param
-    end
-
-    p_mean = p_mean ./ size(residual, 2)
-
-    C_temporal = damped_oscillation(obs_data.t .- obs_data.t', p_mean)
-    C_spatial = spatial_cov_mat
-
-    C_total = kron(C_spatial, C_temporal)
-
-    residual = vec(residual)
-    likelihood_dist = MvNormal(zeros(length(residual)), PDMat(C_total))
-
-    toml_config["sampler"]["likelihood_corr_time"] = p_mean[1]
-    toml_config["sampler"]["likelihood_corr_freq"] = p_mean[2]
-    toml_config["sampler"]["likelihood_spatial_cov"] = [C_spatial[i, :] for i in 1:size(C_spatial, 1)]
+    C_temporal = damped_oscillation(obs_data.t .- obs_data.t', p_fit)
+    C_total    = Symmetric(kron(C_spatial, C_temporal))
+    likelihood_dist = MvNormal(zeros(length(residual)), PDMat(Matrix(C_total)))
+    # record what was used
+    toml_config["likelihood"] = Dict("type" => "agnostic (residual w.r.t. flat bathymetry)",
+        "sigma" => likelihood_σ, "spatial_cov" => [collect(r) for r in eachrow(C_spatial)],
+        "kernel" => "exp(-|τ|/ℓ) cos(2π f τ)", "ell" => p_fit[1], "f" => p_fit[2], "maxlag_s" => maxlag * dt)
 
     println("Calculated likelihood std from flat signal residuals: $(likelihood_σ)")
 end
@@ -247,17 +229,23 @@ end
     return msg
 end
 
+target_dir = abspath(target_dir)
+mkpath(target_dir)
+
 println("Start $(mcmc_config.n_chains) chains with $(mcmc_config.n) samples: \n#############################" )
+
 chain = pmap(1:mcmc_config.n_chains) do i
     try
         Random.seed!(1910 + i) # ensure different seed for each chain
-        sample_chain(model, mcmc_config, init_θ[i], burn_in=mcmc_config.burn_in)
+        c = sample_chain(model, mcmc_config, init_θ[i], burn_in=mcmc_config.burn_in)
+        serialize(joinpath(target_dir, "chain_$(i).jls"), c)
+        c
     catch e
         msg = describe_error(e, catch_backtrace())
-        open("chain_$(i)_error_worker$(myid()).log", "w") do io
+        open(joinpath(target_dir, "chain_$(i)_error_worker$(myid()).log"), "w") do io
             println(io, msg)
         end
-        error("Chain $i failed on worker $(myid()):\n$msg")   # plain ErrorException: serializable
+        nothing
     end
 end
 failed = findall(isnothing, chain)
@@ -285,7 +273,7 @@ if store_exp
     plprior = plot(;title="Chain log prior", xlabel="Iteration", ylabel="Value", legend=:outerright)
     # Serialize the chain
     for (i, initial_θ) in enumerate(init_θ)
-        serialize("chain_$i.jls", chain[i])
+        chain[i] === nothing && continue
 
         # Plot the chain
         plot!(pc,chain[i][:,1:end-4]; label="") # sampled parameters

@@ -26,4 +26,5 @@ module BathymetryReco
     include("swe.jl")
     include("error_model.jl")
     include("mh.jl")
+    include("metrics.jl")
 end

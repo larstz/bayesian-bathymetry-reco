@@ -19,6 +19,12 @@ function get_prior(prior, points)
     return sum(logpdf.(prior, points), dims=1)
 end
 
+# numerically stable log(sum(exp(v)))
+function logsumexp(v)
+    m = maximum(v)
+    return isfinite(m) ? m + log(sum(exp.(v .- m))) : m
+end
+
 function finite_minmax(mat)
     finite_vals = mat[isfinite.(mat)]
     return minimum(finite_vals), maximum(finite_vals)
@@ -39,7 +45,7 @@ end
 println("Read in data from disk")
 
 cwd = pwd()
-lp_experiment = "data/results/lp_scan/lp_scan_2026-04-07-09-43-57"#ARGS[1]
+lp_experiment = ARGS[1]
 
 test_prior = true
 
@@ -48,31 +54,20 @@ scale_vals = 1000
 xlabel = latexstring("b_p")
 ylabel = latexstring("b_w")
 xlims = (1.5, 12.5)
-ylims = (0.01, 0.5)
+ylims = (0.1, 0.71)     # b_w is the standard deviation of the Gaussian
+yticks = 0.1:0.1:0.7
 
-lps = getindex.(deserialize(joinpath(lp_experiment, "log_posterior_values.jls")),1)
-lls = getindex.(deserialize(joinpath(lp_experiment, "log_posterior_values.jls")),2)
-prs = getindex.(deserialize(joinpath(lp_experiment, "log_posterior_values.jls")),3)
-ps = deserialize(joinpath(lp_experiment, "log_posterior_grid_ms.jls"))
-ws = deserialize(joinpath(lp_experiment, "log_posterior_grid_ss.jls"))
-hs = [0.2]
-
-if isfile(joinpath(lp_experiment, "log_posterior_grid_hs.jls"))
-   hs = deserialize(joinpath(lp_experiment, "log_posterior_grid_hs.jls"))
-else
-    println("No h grid found, using default value of 0.2")
-end
-
-if length(unique(hs)) == 1
-    ylabel= latexstring("b_w")
-    ys = ws
-else
-    ylabel= latexstring("b_h")
-    ys = hs
-    ylims = (0.01, 0.3)
-end
+# the scan stores only the log-likelihood on the (b_p, b_w) grid; priors are added here
+lls = deserialize(joinpath(lp_experiment, "log_likelihood_w.jls"))
+ps = deserialize(joinpath(lp_experiment, "log_likelihood_grid_ms.jls"))
+ws = deserialize(joinpath(lp_experiment, "log_likelihood_grid_ss.jls"))
+ys = ws
 
 p_grid = hcat([[μ, σ] for μ in ps for σ in ys]...)
+
+# prior of the paper's position-width test, added to the likelihood for "log_posterior"
+paper_prior = [Uniform(1.5, 12.5), Uniform(0.0, 1.0)]
+lps = lls .+ vec(get_prior(paper_prior, p_grid))
 
 println("Grid size: ", size(p_grid))
 println("size of ys: ", size(ys))
@@ -80,10 +75,13 @@ println("size of ys: ", size(ys))
 lp_mat = permutedims(reshape(lps, length(ys), length(ps)))./scale_vals
 #replace -Inf with NaN
 lp_mat[lp_mat .== -Inf] .= NaN
-ll_mat = permutedims(reshape(lls, length(ys), length(ps)))./scale_vals
+ll_raw = permutedims(reshape(lls, length(ys), length(ps)))
+ll_mat = ll_raw./scale_vals
+ll_mat[ll_mat .== -Inf] .= NaN
 
-marginal_p = vec(log.(sum(exp.(ll_mat), dims=2)))
-marginal_w = vec(log.(sum(exp.(ll_mat), dims=1)))
+# log marginals of the likelihood (uniform grid), from the unscaled values
+marginal_p = [logsumexp(ll_raw[i, :]) for i in axes(ll_raw, 1)]
+marginal_w = [logsumexp(ll_raw[:, j]) for j in axes(ll_raw, 2)]
 
 priors = [[Uniform(1.5, 12.5), Uniform(0.0, 1.0)],
           [Normal(4.0, 0.1), Uniform(0.0, 1.0)],
@@ -101,19 +99,25 @@ end
 
 max_lps = [findmax(lpt) for lpt in lp_test_mats]
 
+pr_paper = vec(get_prior(paper_prior, p_grid))
+println("ps range: ", extrema(ps), "   ws range: ", extrema(ws))
+println("finite lls:        ", count(isfinite, lls), " / ", length(lls))
+println("NaN lls:           ", count(isnan, lls))
+println("finite paper prior: ", count(isfinite, pr_paper), " / ", length(pr_paper))
+
 common_cr = test_prior ? common_colorrange(lp_mat, ll_mat, lp_test_mats...) : common_colorrange(lp_mat, ll_mat)
 levels = range(common_cr[1], common_cr[2], length=50)
 
 println("Plotting log-posterior")
 f = Figure()
-ax = Axis(f[1, 1]; title=latexstring("\\log\\pi_L(H|b)+\\log\\pi_\\mathrm{Prior}(b)"), xlabel=xlabel, ylabel=ylabel, limits=(xlims, ylims), xticks=1.5:1.:12.5, yticks=[0.01,0.05:0.05:0.5...])
+ax = Axis(f[1, 1]; title=latexstring("\\log\\pi_L(H|b)+\\log\\pi_\\mathrm{Prior}(b)"), xlabel=xlabel, ylabel=ylabel, limits=(xlims, ylims), xticks=1.5:1.:12.5, yticks=yticks)
 cont = contourf!(ax,ps, ys, lp_mat; nan_color=:white, levels=levels)
 Colorbar(f[1, 2], cont)
 Label(f[1, 2, Top()], halign=:left, text=L"\times10^3")
 
 println("Plotting log-likelihood")
 fll = Figure()
-axll = Axis(fll[1, 1]; title=latexstring("\\log\\pi_L(H|b)"), xlabel=xlabel, ylabel=ylabel, limits=(xlims, ylims),  xticks=1.5:1.:12.5, yticks=[0.01,0.05:0.05:0.5...])
+axll = Axis(fll[1, 1]; title=latexstring("\\log\\pi_L(H|b)"), xlabel=xlabel, ylabel=ylabel, limits=(xlims, ylims),  xticks=1.5:1.:12.5, yticks=yticks)
 contll = contourf!(axll,ps, ys, ll_mat; nan_color=:white, levels=levels)
 Colorbar(fll[1, 2], contll)
 Label(fll[1, 2, Top()], halign=:left, text=L"\times10^3")
@@ -124,7 +128,7 @@ ax_marginal_p = Axis(f_marginal_p[1, 1]; xlabel=xlabel, ylabel=L"\log\pi_L(H|b_p
 lines!(ax_marginal_p, ps, marginal_p)
 
 f_marginal_w = Figure()
-ax_marginal_w = Axis(f_marginal_w[1, 1]; xlabel=xlabel, ylabel=L"\log\pi_L(H|b_w)", limits=(ylims, (minimum(marginal_w), maximum(marginal_w))), xticks=[0.01,0.05:0.05:0.5...])
+ax_marginal_w = Axis(f_marginal_w[1, 1]; xlabel=ylabel, ylabel=L"\log\pi_L(H|b_w)", limits=(ylims, (minimum(marginal_w), maximum(marginal_w))), xticks=yticks)
 lines!(ax_marginal_w, ys, marginal_w)
 
 
@@ -133,7 +137,7 @@ if test_prior
     for lp_test in lp_test_mats
         println("Plotting test log-posterior with prior")
         fpr = Figure()
-        axpr = Axis(fpr[1, 1]; title=latexstring("\\log\\pi_L(H|b)+\\log\\pi_\\mathrm{Prior}(b)"), xlabel=xlabel, ylabel=ylabel, limits=(xlims, ylims),xticks=1.5:1.:12.5, yticks=[0.01,0.05:0.05:0.5...])
+        axpr = Axis(fpr[1, 1]; title=latexstring("\\log\\pi_L(H|b)+\\log\\pi_\\mathrm{Prior}(b)"), xlabel=xlabel, ylabel=ylabel, limits=(xlims, ylims),xticks=1.5:1.:12.5, yticks=yticks)
         contpr = contourf!(axpr,ps, ys, lp_test; nan_color=:white, levels=levels, extendlow=:auto)
         Colorbar(fpr[1, 2], contpr)
         Label(fpr[1, 2, Top()], halign=:left, text=L"\times10^3")
@@ -199,13 +203,15 @@ if length(ARGS) == 2
     println("Plotting max posterior")
     _, idmax = max_lps[plot_id]
     println("Max Posterior: ", idmax)
-    max_p = [ps[idmax[1]], σs[idmax[2]]]
+    max_p = [ps[idmax[1]], ys[idmax[2]]]
     println("Max Posterior: ", max_p)
-    scatter!(f_chn.content[1], max_p[1], max_p[2], color=:black, markersize=5)
+    scatter!(f_chn.content[1], max_p[1], max_p[2], color=:grey, markersize=5)
+    scatter!(f_chn.content[1], 4.0, sqrt(0.05), color=:black, markersize=5)
     chain_elem = [LineElement(color=line_colors[i], linestyle=nothing,
         linepoints=Point2f[(0, i/(n_chains+1)), (1, i/(n_chains+1))]) for i in 1:n_chains]
-    max_elem = MarkerElement(color=:black, marker=:circle, markersize=5)
-    axislegend(f_chn.content[1], [chain_elem, max_elem], ["Chains", "Max Posterior"])
+    max_elem = MarkerElement(color=:grey, marker=:circle, markersize=5)
+    true_elem = MarkerElement(color=:black, marker=:star5, markersize=5)
+    axislegend(f_chn.content[1], [chain_elem, max_elem, true_elem], ["Chains", "Max Posterior", "Truth"])
 
     cd(chain_experiment)
 

@@ -1,5 +1,6 @@
 using Pkg
 Pkg.activate(".")
+ENV["GKSwstype"] = "nul"
 using Serialization
 using Plots
 using StatsPlots
@@ -54,7 +55,7 @@ end
 solver = swe_solver(sim_config)
 forward(params) = simulation(params, solver, obs_data)
 
-burnin = 1000
+burnin = 20_000
 sample_number= size(chain, 1)
 
 bathy_before_burnin = chain[1:sample_number,1:mcmc_config.dim]
@@ -75,22 +76,24 @@ println("Acceptance rate at the end of the chain: ", round(ar[end], digits=4))
 
 
 xs = range(1.5,15.0,mcmc_config.dim)
+xf = xs[2:end-1] # end points are fixed
+bathy_free = bathy[:,2:end-1]
 if obs_config.real_data || sim_config.bathy_name == "exact_bathy"
     exact_b = exp_bathymetry(xs)
 else
     exact_b = PCHIPInterpolation(exact_b, obs_data.sim_x; extrapolation = ExtrapolationType.Constant)(xs)
 end
-ylims = (minimum(exact_b)-0.055, maximum(exact_b)+0.01)
+plot_ylims = (minimum(exact_b)-0.055, maximum(exact_b)+0.01)
 
 mean_bathy = vec(mean(bathy, dims=1))
 median_bathy = vec(median(bathy, dims=1))
 mode_bathy = vec(bathy[argmax(lp), :])
 
 
-bathy_nrmse = sqrt.(mean((mean_bathy .- exact_b).^2)) ./ (maximum(exact_b) .- minimum(exact_b))*100
-bathy_l2 = sqrt(sum((mean_bathy .- exact_b).^2))/sqrt(sum(exact_b.^2))*100
-bathy_linf = maximum(abs.(mean_bathy .- exact_b))/maximum(exact_b)*100
-mcmc_chain = Chains(bathy)
+bathy_nrmse = nrmse(mean_bathy, exact_b)
+bathy_l2 = relL2(mean_bathy, exact_b)
+bathy_linf = relLinf(mean_bathy, exact_b)
+mcmc_chain = Chains(bathy_free)
 grid_error = mcse(mcmc_chain)[:, :mcse]
 grid_ci_low = hpd(mcmc_chain)[:, :lower]
 grid_ci_high = hpd(mcmc_chain)[:, :upper]
@@ -126,37 +129,28 @@ end
 t_vals = [t_from_neff(ne) for ne in n_eff]
 
 # mean CI (mean ± t * MCSE)
-mean_ci_low = mean_bathy .- t_vals .* grid_error
-mean_ci_high = mean_bathy .+ t_vals .* grid_error
+mean_ci_low = mean_bathy[2:end-1] .- t_vals .* grid_error
+mean_ci_high = mean_bathy[2:end-1] .+ t_vals .* grid_error
 
-ci_half_width = mean_ci_high .- mean_bathy
+ci_half_width = mean_ci_high .- mean_bathy[2:end-1]
 
 ci_perc_width = ci_half_width ./intv_width *100
 println("Mean CI width as percentage of HPD width: ", round(mean(ci_perc_width), digits=2), "%")
 println("Max Mean CI width as percentage of HPD width: ", round(maximum(ci_perc_width), digits=2), "%")
 
 
-result_df = DataFrame(x=xs, mean_bathy=mean_bathy, mean_ci_low=mean_ci_low, mean_ci_high=mean_ci_high, mcse=grid_error , grid_ci_high=grid_ci_high, grid_ci_low=grid_ci_low, n_eff=n_eff, t_multiplier=t_vals)
+result_df = DataFrame(x=xf, mean_bathy=mean_bathy[2:end-1], mean_ci_low=mean_ci_low, mean_ci_high=mean_ci_high, mcse=grid_error , grid_ci_high=grid_ci_high, grid_ci_low=grid_ci_low, n_eff=n_eff, t_multiplier=t_vals)
 CSV.write(joinpath(exp, "bathy_statistics_$(burnin)_$(sample_number).csv"), result_df)
 
 
 if plot_results
 
-    println("#############################\nCreate Gif" )
-    if ani
-        anim = @animate for (i, b) in enumerate(eachrow(bathy[1:10:end,:]))
-            plot(xs, b, label="chain $i", ylims=ylims, xlabel="x", ylabel="b(x)",title="Bathymetry Sample progression")
-            plot!(xs, exact_b, label="True Bathymetry", color=:black)
-    end every 10
-
-    gif(anim, exp*"/plots/chain_progression.gif", fps=10)
-    end
     println("#############################\nCreate error plot" )
 
     bathy_label = latexstring("b_i, \\ \\mathrm{NRMSE} = $(round(bathy_nrmse, digits=3))")
 
     error_plot = scatter(xs, mean_bathy, yerror=grid_error, label="Mean of last $(size(bathy)[1]-burnin) samples",
-        ylims=ylims, xlabel=L"x [m]", ylabel=L"b(x) [m]", title="Bathymetry Sample Mean with MCSE Error Bars", grid=true)
+        ylims=plot_ylims, xlabel=L"x [m]", ylabel=L"b(x) [m]", title="Bathymetry Sample Mean with MCSE Error Bars", grid=true)
     plot!(error_plot, xs, mean_bathy; label=bathy_label, color=Plots.palette(:default)[1])
     plot!(error_plot, xs, exact_b, label="True Bathymetry", color=:black)
 
@@ -174,8 +168,8 @@ if plot_results
     println("Store at $(exp*"/plots/mean_bathy_errorbars_$(burnin)_$(sample_number)$(appendix).png")")
 
     ciplot = plot(xs, exact_b; label="Exact bathymetry", color=:black)
-    plot!(ciplot, xs, mean_bathy, ribbon=(mean_bathy .- grid_ci_low, grid_ci_high .- mean_bathy),  color=Plots.palette(:default)[1], label="95% HPD",
-        ylims=ylims, xlabel=L"x \ [m]", ylabel=L"b(x) \ [m]", grid=true)
+    plot!(ciplot, xs, mean_bathy, ribbon=(mean_bathy .- [0;grid_ci_low;0], [0;grid_ci_high;0] .- mean_bathy),  color=Plots.palette(:default)[1], label="95% HPD",
+        ylims=plot_ylims, xlabel=L"x \ [m]", ylabel=L"b(x) \ [m]", grid=true)
     plot!(ciplot, xs, mean_bathy; label=bathy_label, color=Plots.palette(:default)[2])
 
     if include_adjoint
@@ -193,9 +187,9 @@ if plot_results
 
     # Combined comparison plot: HPD vs Mean ± t·MCSE
     comp_plot = plot(xs, exact_b; label="Exact bathymetry", color=:black, legend_title_font_pointsize=10)
-    plot!(comp_plot, xs, mean_bathy, ribbon=(mean_bathy .- grid_ci_low, grid_ci_high .- mean_bathy), color=Plots.palette(:default)[1], label="95% HPD", fillalpha=0.5,
-    ylims=ylims, xlabel=L"x \ [\mathrm{m}]", ylabel=L"b(x) \ [\mathrm{m}]", grid=true)
-    plot!(comp_plot, xs, mean_bathy, ribbon=(mean_bathy .- mean_ci_low, mean_ci_high .- mean_bathy), color=Plots.palette(:default)[2], label="Mean ± 95% CI", fillalpha=0.5)
+    plot!(comp_plot, xs, mean_bathy, ribbon=(mean_bathy .- [0;grid_ci_low;0], [0;grid_ci_high;0] .- mean_bathy), color=Plots.palette(:default)[1], label="95% HPD", fillalpha=0.5,
+    ylims=plot_ylims, xlabel=L"x \ [\mathrm{m}]", ylabel=L"b(x) \ [\mathrm{m}]", grid=true)
+    plot!(comp_plot, xs, mean_bathy, ribbon=(mean_bathy .- [0;mean_ci_low;0], [0;mean_ci_high;0] .- mean_bathy), color=Plots.palette(:default)[2], label="Mean ± 95% CI", fillalpha=0.5)
     scatter!(comp_plot, [3.5,5.5,7.5], [0,0,0], label="Sensor locations", color=:black, markersize=6, marker=:star5)
     # add sparse errorbars for Mean ± t·MCSE on combined plot (every 5th point)
     idx = 1:5:length(xs)

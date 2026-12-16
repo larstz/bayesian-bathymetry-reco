@@ -2,7 +2,11 @@ using Pkg
 Pkg.activate(".")
 
 using BathymetryReco
-using Statistics, CSV, DataFrames
+using Statistics, CSV, DataFrames, StatsBase
+using Plots
+
+include("my_theme.jl")
+theme(:custom)
 
 # general setup
 xbounds    = [1.5, 15.0]
@@ -33,7 +37,7 @@ observe(cfg, k) = load_observation(heat_file(cfg, k), tstart, tinterval, sensor_
 rms(x) = sqrt(mean(abs2, x))
 l2(x) = sqrt(sum(abs2, x))
 rell2(x, o) = l2(x)/l2(o)
-mm(x)  = round(x * 1e3, sigdigits=2)
+mm(x)  = round(x * 1e3, sigdigits=4)
 
 # forward model, returns H at the sensors on the observation grid (every dt_obs)
 
@@ -83,18 +87,19 @@ H_f  = forward(make_setup(bc1, 5e-5, 128,  "flat"), flat_bathy)   # data-generat
 println("Flat bed analysis:")
 for (i, s) in enumerate(sensor_pos)
     println("Sensor at $(s) m:",
-            "old error estimation: std per heat = ", [std(r_flat[k][:, i]) for k in flat_heats], " m",
-            " rms r_flat per heat = ", [mm(rms(r_flat[k][:, i])) for k in flat_heats], " mm",
-            " | rms(r_flat heat 2 - heat 1) = ", mm(rms(r_flat[2][:, i] .- r_flat[1][:, i])), " mm",
-            " | rms(H_coarse - H_fine) = ", mm(rms(H_c[:, i] .- H_f[:, i])), " mm",
-            " | rms(H_dt0.01 - H_dt0.001) = ", mm(rms(H_c[:, i] .- H_dt[:, i])), " mm",
-            " | rms(H_nx64 - H_nx128) = ", mm(rms(H_c[:, i] .- H_dx[:, i])), " mm")
+            "old error estimation: std per heat = ", [mm(std(r_flat[k][:, i])) for k in flat_heats], " mm\n",
+            " rms r_flat per heat = ", [mm(rms(r_flat[k][:, i])) for k in flat_heats], " mm\n",
+            " | rms(r_flat heat 2 - heat 1) = ", mm(rms(r_flat[2][:, i] .- r_flat[1][:, i])/sqrt(2)), " mm\n",
+            " | rms(H_coarse - H_fine) = ", mm(rms(H_c[:, i] .- H_f[:, i])), " mm\n",
+            " | rms(H_dt0.01 - H_dt0.001) = ", mm(rms(H_c[:, i] .- H_dt[:, i])), " mm\n",
+            " | rms(H_nx64 - H_nx128) = ", mm(rms(H_c[:, i] .- H_dx[:, i])), " mm\n",
+            " | rms(F_nx128 - F_nx256) = ", mm(rms(H_dx[:, i] .- H_2dx[:, i])), " mm")
 
 end
 
 # Experimental bathymetry
 
-bump_heats = 1:3
+bump_heats = 1:20
 r_bump = Dict{Int, Matrix{Float64}}()
 for k in bump_heats
     # compare forward model with inference discretization bump to bump
@@ -104,11 +109,22 @@ for k in bump_heats
     r_bump[k] = o.H .- H
 end
 
+# heat-to-heat variability of the residual to the true bathymetry
+# r_k = δ + ε_k: the std over heats at each time removes the common δ
+println("Heat-to-heat variability (heats $(first(bump_heats))–$(last(bump_heats))):")
+for (i, s) in enumerate(sensor_pos)
+    R = hcat([r_bump[k][:, i] for k in bump_heats]...)   # time × heats
+    σ_heat  = rms(vec(std(R, dims=2)))                   # heat-specific std
+    σ_total = rms(R)                                     # total residual
+    share   = 1 - σ_heat^2 / σ_total^2                   # common (discrepancy) share
+    println("Sensor at $(s) m: σ_heat = ", mm(σ_heat), " mm, rms r_bump = ",
+            mm(σ_total), " mm, common share = ", round(100share, digits=1), " %")
+end
+
 # numerical convergence checks for experimental bathymetry
 bc1_bump  = heat_file("with_bathymetry", 1)
 H_c_bump  = forward(make_setup(bc1_bump, 0.01, 64,   "bump"), exp_bathymetry)   # inference settings
 H_dt_bump = forward(make_setup(bc1_bump, 1e-3, 64,   "bump"), exp_bathymetry)   # time step of Angel et al.
-H_inf_bump  = forward(make_setup(bc1_bump, 0.01, 96,   "bump"), exp_bathymetry)   # possible inference settings
 H_dx_bump  = forward(make_setup(bc1_bump, 0.01, 128,   "bump"), exp_bathymetry)
 H_dx_dt_bump = forward(make_setup(bc1_bump, 0.001, 128,   "bump"), exp_bathymetry)
 H_2dx_bump  = forward(make_setup(bc1_bump, 0.01, 256,   "bump"), exp_bathymetry)
@@ -117,11 +133,46 @@ H_f_bump  = forward(make_setup(bc1_bump, 5e-5, 128,  "bump"), exp_bathymetry)   
 println("Experimental bathymetry:")
 for (i, s) in enumerate(sensor_pos)
     println("Sensor at $(s) m:",
-            "old error estimation: std per heat = ", [std(r_bump[k][:, i]) for k in bump_heats], " m",
-            " rms r_bump per heat = ", [mm(rms(r_bump[k][:, i])) for k in bump_heats], " mm",
-            " | rms(r_bump heat 2 - heat 1) = ", mm(rms(r_bump[2][:, i] .- r_bump[1][:, i])), " mm",
-            " | rms(F_coarse - F_fine) = ", mm(rms(H_c_bump[:, i] .- H_f_bump[:, i])), " mm",
-            " | rms(F_dt0.01 - F_dt0.001) = ", mm(rms(H_c_bump[:, i] .- H_dt_bump[:, i])), " mm",
-            " | rms(F_nx64 - F_nx96) = ", mm(rms(H_c_bump[:, i] .- H_dx_bump[:, i])), " mm",
+            "old error estimation: std per heat = ", [mm(std(r_bump[k][:, i])) for k in bump_heats], " mm\n",
+            " rms r_bump per heat = ", [mm(rms(r_bump[k][:, i])) for k in bump_heats], " mm\n",
+            " | rms(r_bump heat 2 - heat 1) = ", mm(rms(r_bump[2][:, i] .- r_bump[1][:, i])/sqrt(2)), " mm\n",
+            " | rms(F_coarse - F_fine) = ", mm(rms(H_c_bump[:, i] .- H_f_bump[:, i])), " mm\n",
+            " | rms(F_dt0.01 - F_dt0.001) = ", mm(rms(H_c_bump[:, i] .- H_dt_bump[:, i])), " mm\n",
+            " | rms(F_nx64 - F_nx128) = ", mm(rms(H_c_bump[:, i] .- H_dx_bump[:, i])), " mm\n",
             " | rms(F_nx128 - F_nx256) = ", mm(rms(H_dx_bump[:, i] .- H_2dx_bump[:, i])), " mm")
 end
+
+
+bump_heats = 1:3
+r_agno = Dict{Int, Matrix{Float64}}()
+for k in bump_heats
+    # compare forward model with inference discretization bump to bump
+    o = observe("with_bathymetry", k)
+    H = forward(make_setup(heat_file("with_bathymetry", k), dt_inf, nx_inf, "agno"), flat_bathy)
+    @assert size(H) == size(o.H)
+    r_agno[k] = o.H .- H
+    println("test")
+end
+
+# agnostic analysis
+println("Agnostic residual:")
+for (i, s) in enumerate(sensor_pos)
+    println("Sensor at $(s) m:",
+            "old error estimation: std per heat = ", [mm(std(r_agno[k][:, i])) for k in bump_heats], " mm\n",
+            " rms r_agno per heat = ", [mm(rms(r_agno[k][:, i])) for k in bump_heats], " mm")
+end
+
+
+# cross-correlation of the agnostic residual (Heat 1) between sensor pairs
+r = r_agno[1]                          # time × sensors (2, 3, 4)
+maxlag = round(Int, 3.0 / dt_obs)      # ±3 s
+lags = -maxlag:maxlag
+pairs = [(1, 2), (1, 3), (2, 3)]       # (2,3), (2,4), (3,4)
+names = ["Sensor 2–3", "Sensor 2–4", "Sensor 3–4"]
+
+p = plot(xlabel="τ [s]", ylabel="ρ(τ)", ylims=(-1, 1))
+for ((i, j), n) in zip(pairs, names)
+    plot!(p, lags .* dt_obs, crosscor(r[:, i], r[:, j], lags), label=n)
+end
+vline!(p, [0], color=:black, ls=:dash, label="")
+savefig(p, joinpath(sim_dir, "crosscorr_agnostic_heat1.pdf"))

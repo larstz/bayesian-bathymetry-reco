@@ -13,6 +13,8 @@ Data structure to hold the observation data for the bathymetry reconstruction pr
 - `H`: Observed water surface heights at the sensor positions and time points.
 - `tstart`: Starting time of the observations.
 - `noise_std`: Standard deviation of the noise in the observations.
+- `H_bc`: Boundary condition values for the water surface height at the sensor positions.
+- `bc_noise`: Standard deviation of the noise in the boundary condition values.
 """
 struct ObservationData
     t::Array{Float64}
@@ -21,7 +23,12 @@ struct ObservationData
     H::Array{Float64}
     tstart::Float64
     noise_std::Array{Float64}
+    H_bc::Vector{Float64}
+    bc_noise::Float64
 end
+
+ObservationData(t, pos, x, H, t0, noise) =
+    ObservationData(t, pos, x, H, t0, noise, Float64[], NaN)
 
 export add_noise!
 function add_noise!(observation::Array{Float64,2}, noise_std::Float64)

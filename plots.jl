@@ -1,6 +1,6 @@
 using Pkg
 Pkg.activate(".")
-
+ENV["GKSwstype"] = "nul"
 using BathymetryReco
 using Plots
 using Statistics
@@ -41,17 +41,19 @@ end
 
 # Load the MCMC samples
 files = readdir(experiment)
-chains = filter(x -> occursin(r"chain_[0-9]+.jls", x), files)
+chains = filter(x -> occursin(r"chain_[0-9]+\.jls", x), files)
+chain_ids = parse.(Int, match.(r"\d+", chains) .|> m -> m.match)
+p = sortperm(chain_ids); chains = chains[p]; chain_ids = chain_ids[p]
 n_chains = length(chains)
 samples = [deserialize(joinpath(experiment, file)) for file in chains]
-burn_in = 200
-
+burn_in = 3000
+n_params = size(samples[1])[2]-4 # last 4 are internal values
 sample_mean = mean.(samples, dims=1)
 samples_mat = hcat(samples...)
 
 stored_vals = Int64(size(samples_mat, 2)/n_chains)
-param_names = ["\\mu", "\\sigma^2", "lpost", "ll", "lprior","ar"]
-chain_param = [:mu, :sigma2, :lpost, :ll, :lprior, :ar]
+param_names = n_params==2 ? ["\\mu", "\\sigma", "lpost", "ll", "lprior","ar"] : ["\\mu", "\\sigma^2", "h", "lpost", "ll", "lprior","ar"]
+chain_param = n_params==2 ? [:mu, :sigma, :lpost, :ll, :lprior, :ar] : [:mu, :sigma, :h, :lpost, :ll, :lprior, :ar]
 chain_internals = [:lpost, :ll, :lprior, :ar]
 chain_array = reshape(samples_mat[burn_in+1:end, :], (:, stored_vals, n_chains))
 
@@ -70,12 +72,12 @@ if plot_chains
         param_per_chain = getindex.(samples, :, i)
         pc = plot(;xlabel="Iteration", legend=:outerright)
         plot!(pc, param_per_chain, label=permutedims(latexstring.("$(param)_".*string.(1:n_chains))))
-        xaxis!(pc, xminorgrid=true, xlims=(-10,2100))
+        xaxis!(pc, xminorgrid=true)
         if param == "\\sigma^2"
             yaxis!(pc, yticks=0:0.1:1.0, yformatter=ticks1dec, yminorticks=2, ylabel=latexstring("$(param)\\ [\\mathrm{m}^2]"), yminorgrid=true)
         end
         if param == "\\mu"
-            yaxis!(pc, yticks=0.0:1.0:7.0, ylim=(0.9,7.1),yformatter=ticks1dec, ylabel=latexstring("$(param)\\ [\\mathrm{m}]"))
+            yaxis!(pc, yticks=0.0:1.0:9.0, ylim=(0.9,9.1),yformatter=ticks1dec, ylabel=latexstring("$(param)\\ [\\mathrm{m}]"))
         end
         savefig(pc, joinpath(plot_path, "pngs", "chain_val_$(i).png"))
         savefig(pc, joinpath(plot_path, "pdfs", "chain_val_$(i).pdf"))
@@ -109,9 +111,9 @@ if plot_bathys
         mcmc_bathy = Chains(bathys)
         ci_low = hpd(mcmc_bathy)[:, :lower]
         ci_high = hpd(mcmc_bathy)[:, :upper]
-        bathy_l2 = round.(sqrt(sum((bathy_mean .- exact_b).^2)) / sqrt(sum((exact_b).^2)), digits=4)
-        bathy_linf = maximum(abs.(bathy_mean .- exact_b))/maximum(exact_b)*100
-        bathy_nrmse = (sqrt(mean(bathy_mean .- exact_b).^2) / (maximum(exact_b) - minimum(exact_b)))*100
+        bathy_l2 = round.(relL2(bathy_mean, exact_b), digits=4)
+        bathy_linf = round.(relLinf(bathy_mean, exact_b), digits=4)
+        bathy_nrmse = nrmse(bathy_mean, exact_b)
 
         metrics_dict = Dict("NRMSE" => bathy_nrmse,
                     "rL2" => bathy_l2,
@@ -121,7 +123,7 @@ if plot_bathys
         CSV.write(metrics_file, metrics_df)
 
         ciplot = plot(x, exact_b; label="Exact bathymetry", color=:black, ylims=(-0.01,0.21), xlabel=L"x \ [m]", ylabel=L"b(x) \ [m]")
-        plot!(ciplot, x, bathy_mean, ribbon=(bathy_mean .- ci_low, ci_high .- bathy_mean),  color=Plots.palette(:default)[1], label="95% Credible Interval")
+        plot!(ciplot, x, bathy_mean, ribbon=(bathy_mean .- ci_low, ci_high .- bathy_mean),  color=Plots.palette(:default)[1], label="95% HPD")
         plot!(ciplot, x, bathy_mean;   color=Plots.palette(:default)[2], label=latexstring("b_i, \\ \\mathrm{NRMSE} = $(round(bathy_nrmse, digits=3))"))
         scatter!(ciplot, [3.5,5.5,7.5], [0,0,0], label="Sensor locations", color=:black, markersize=6, marker=:star5)
         savefig(ciplot, joinpath(plot_path, "pngs", "mean_bathy_credible_interval_$(idx)_bi_$(burn_in).png"))
@@ -138,5 +140,66 @@ if plot_bathys
             savefig(psim, joinpath(plot_path, "pdfs", "sim_chain_$(idx)_sensor_$(i).pdf"))
         end
 
+    end
+
+    # Pool similar modes run evaluate_single_run.jl first
+    tname = basename(normpath(experiment))
+    default_status = obs_config.real_data || occursin("exact_bathy", experiment) ?
+        joinpath(experiment, "chain_status.csv") :                  # evaluate_single_run.jl
+        joinpath(dirname(normpath(experiment)), "chain_status.csv") # evaluate_chains.jl (root)
+    status_file = length(ARGS) >= 2 ? ARGS[2] : default_status
+
+    # check chain status exists and is up to date
+    newest_chain = maximum(mtime.(joinpath.(experiment, chains)))
+    if !isfile(status_file)
+        error("Chain status not found: $status_file\nCreate it first with:\n  $eval_cmd")
+    elseif mtime(status_file) < newest_chain
+        error("Chain status is older than the chains in $experiment: $status_file\nRerun:\n  $eval_cmd")
+    end
+    @info "Using chain status from $status_file"
+
+    st = CSV.read(status_file, DataFrame)
+    st = st[string.(st.target) .== tname, :]
+    isempty(st) && @warn "target $tname not found in $status_file (check the target names)"
+    used_ids = st[st.used, :chain]
+
+    if isempty(used_ids)
+        @warn "No reported chains for $tname; no pooled figure"
+    else
+
+        sel = [samples[findfirst(==(c), chain_ids)][burn_in+1:end, 1:end-4] for c in used_ids]
+        θ_pool = vcat(sel...)                                   # (N_pooled × n_params)
+        pn = n_params == 2 ? [:b_p, :w] : [:b_p, :w, :h]
+        pooled_param_chains = Chains(cat(sel...; dims = 3), pn)     # (draws, params, chains)
+
+        param_mean = mean(pooled_param_chains)                       # ChainDataFrame
+        param_hpd  = hpd(pooled_param_chains)                        # 95 % by default (alpha = 0.05)
+        param_ess  = ess(pooled_param_chains; kind = :tail)
+        param_mcse = mcse(pooled_param_chains)
+
+        params_df = DataFrame(param = string.(pn),
+                            mean  = param_mean[:, :mean],
+                            lower = param_hpd[:, :lower],
+                            upper = param_hpd[:, :upper],
+                            ess_tail = param_ess[:, :ess],
+                            mcse  = param_mcse[:, :mcse])
+        CSV.write(joinpath(experiment, "params_pooled_bi_$(burn_in).csv"), params_df)
+
+        B = reduce(vcat, (bathymetry(x, θ)' for θ in eachrow(θ_pool)))
+        b_mean_pooled = vec(mean(B, dims = 1))
+        hpd_pooled = hpd(Chains(B))
+        lo, hi = hpd_pooled[:, :lower], hpd_pooled[:, :upper]
+
+        metrics = DataFrame(target = tname, chains = join(used_ids, ";"), n_samples = size(B, 1),
+                            rL2 = relL2(b_mean_pooled, exact_b), rLinf = relLinf(b_mean_pooled, exact_b),
+                            NRMSE = nrmse(b_mean_pooled, exact_b))
+        CSV.write(joinpath(experiment, "metrics_pooled_bi_$(burn_in).csv"), metrics)
+
+        ciplot_pooled = plot(x, exact_b; label="Exact bathymetry", color=:black, ylims=(-0.01,0.21), xlabel=L"x \ [m]", ylabel=L"b(x) \ [m]")
+        plot!(ciplot_pooled, x, b_mean_pooled, ribbon=(b_mean_pooled .- lo, hi .- b_mean_pooled),  color=Plots.palette(:default)[1], label="95% HPD")
+        plot!(ciplot_pooled, x, b_mean_pooled;   color=Plots.palette(:default)[2], label=latexstring("\\bar{b}_i, \\ \\mathrm{NRMSE} = $(round(nrmse(b_mean_pooled, exact_b), digits=3))"))
+        scatter!(ciplot_pooled, [3.5,5.5,7.5], [0,0,0], label="Sensor locations", color=:black, markersize=6, marker=:star5)
+        savefig(ciplot_pooled, joinpath(plot_path, "pngs", "mean_bathy_credible_interval_pooled_$(burn_in).png"))
+        savefig(ciplot_pooled, joinpath(plot_path, "pdfs", "mean_bathy_credible_interval_pooled_$(burn_in).pdf"))
     end
 end

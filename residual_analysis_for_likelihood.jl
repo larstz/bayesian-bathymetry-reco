@@ -6,6 +6,7 @@ using Dates
 using TOML
 using Serialization
 using Plots
+using LaTeXStrings
 
 using Distributions
 using PDMats
@@ -17,6 +18,11 @@ using StatsBase
 using LsqFit
 using FFTW
 using Random
+
+include("my_theme.jl")
+theme(:custom)
+
+rms(x) = sqrt(mean(abs2,x))
 
 Random.seed!(1910)
 
@@ -60,7 +66,7 @@ println("##############################\nLoad experiment data")
 
 if obs_config.real_data
     obs_data = load_observation(obs_config.path, sim_config.tstart, sim_config.tinterval,
-    sensor_id  = obs_config.sensor_id, noise_var=obs_config.noise_var)
+    sensor_id  = obs_config.sensor_id, noise_std=obs_config.noise_var)
     exp_type = "heat_tests"
     if occursin("mean", obs_config.path)
         exp_type = "heat_tests/mean_tests"
@@ -75,62 +81,125 @@ end
 ###############################################################################
 # Setup the forward model, likelihood, prior and proposal for MCMC sampling   #
 ###############################################################################
+xs = collect(range(sim_config.xbounds[1], sim_config.xbounds[2], length=mcmc_config.dim))
 
 # define forward model
 solver = swe_solver(sim_config)
-forward_model(params, correlated::Bool=true) = simulation(params, solver, obs_data, correlated=correlated)
+forward_model_uncorrelated(params) = simulation(params, solver, obs_data, correlated=false)
+forward_model_correlated(params) = simulation(params, solver, obs_data, correlated=true)
 
 # Defining likelihood distribution
-likelihood_σ = mcmc_config.likelihood_σ
-if likelihood_σ == 0.0
-    flat_signal = forward_model(zeros(mcmc_config.dim), false)
-    residual = obs_data.H .- flat_signal
-    likelihood_σ = vec(std(residual, dims=1)) # set to std of flat signal residuals
-    spatial_cov_mat = cov(residual)
-    println("Calculated likelihood std from flat signal residuals: $(likelihood_σ)")
+# bathymetry-agnostic error model: residual w.r.t. flat reference bathymetry (no bathymetry knowledge)
+flat_signal = forward_model_uncorrelated(zeros(mcmc_config.dim))
+true_signal = forward_model_uncorrelated(exp_bathymetry(xs))
+residual    = obs_data.H .- flat_signal
+residual_true = obs_data.H .- true_signal
+timesteps   = length(obs_data.t)
+dt          = obs_data.t[2] - obs_data.t[1]
+
+println("Residual error agnostic (RMS): 2 $(rms(residual[:,1])), 3 $(rms(residual[:,2])), 4 $(rms(residual[:,3]))")
+println("Residual error truth (RMS): 2 $(rms(residual_true[:,1])), 3 $(rms(residual_true[:,2])), 4 $(rms(residual_true[:,3]))")
+C_spatial   = cov(residual)                                   # variance per sensor + covariance between sensors
+likelihood_σ = sqrt.(diag(C_spatial))
+println("likelihood std per sensor (agnostic): $(likelihood_σ)")
+
+# temporal correlation: damped oscillation, fitted jointly to all sensors up to ~one wave period
+maxlag = min(300, timesteps ÷ 3)
+lags   = collect(0:maxlag) .* dt
+acf    = autocor(residual, 0:maxlag)                          # (maxlag+1) × sensors
+
+Sf  = abs.(fft(residual, 1)) .^ 2                             # initial guess: dominant frequency
+idx = 2:div(timesteps, 2)
+fr  = fftfreq(timesteps, 1 / dt)[idx][[argmax(Sf[idx, i]) for i in axes(Sf, 2)]]
+p0  = [1.0, mean(fr)]
+
+damped_oscillation(τ, p) = exp.(-abs.(τ) ./ p[1]) .* cos.(2π * p[2] .* τ)
+p_fit = curve_fit(damped_oscillation, repeat(lags, size(acf, 2)), vec(acf), p0).param
+println("temporal kernel: ℓ = $(p_fit[1]) s, f = $(p_fit[2]) Hz")
+
+C_temporal = damped_oscillation(obs_data.t .- obs_data.t', p_fit)
+C_total    = Symmetric(kron(C_spatial, C_temporal))
+likelihood_dist = MvNormal(zeros(length(residual)), PDMat(Matrix(C_total)))
+
+###############################################################################
+# Plots for the paper: residuals and (fitted) autocorrelation, side by side   #
+###############################################################################
+
+half_size = (0.7 * textwidth, 0.8 * 0.7 * textwidth)       # two panels next to each other in the text width
+sensor_labels = ["Sensor $(s)" for s in obs_config.sensor_id]
+
+# save as pdf and crop to the content (pdfcrop from TeX Live) to remove the whitespace GR adds
+function savefig_cropped(p, file)
+    savefig(p, file)
+    if Sys.which("pdfcrop") === nothing
+        @warn "pdfcrop not found, $(file) is not cropped"
+        return
+    end
+    tmp = file * ".tmp.pdf"
+    run(pipeline(`pdfcrop --margins 1 $(file) $(tmp)`, stdout=devnull))
+    mv(tmp, file; force=true)
 end
 
-timesteps = length(obs_data.t)
+# residuals r_i(t) = H_obs,i(t) - F_i(0)
+residual_plot = plot(obs_data.t, 1e3 .* residual; label=permutedims(sensor_labels),
+    xlabel=L"t \ [\mathrm{s}]", ylabel=L"R_i(t) \ [\mathrm{mm}]", size=half_size, legend=false)
 
-acf = autocor(residual, 0:timesteps-1)
-# estimate dominant frequency of the residual signal for correlation fit initial guess
-Rf = fft(residual.- mean(residual))
-Sf = abs.(Rf).^2
+# empirical ACF per sensor and the jointly fitted damped oscillation
+acf_plot = plot(lags, acf; label=permutedims(sensor_labels),
+    xlabel=L"\tau \ [\mathrm{s}]", ylabel=L"\rho(\tau)", size=half_size, legend=false, ylims=(-1, 1))
+plot!(acf_plot, lags, damped_oscillation(lags, p_fit); label="Fit", color=:black, linestyle=:dash)
 
-# positive frequencies only
-idx = 1:div(timesteps,2)
+savefig_cropped(residual_plot, joinpath(out_dir, "residuals.pdf"))
+savefig_cropped(acf_plot, joinpath(out_dir, "residual_acf.pdf"))
 
-max_fr_id = argmax(Sf[idx, :], dims=1)
+###############################################################################
+# Cross-correlation between sensors (reviewer: cross-sensor correlation)      #
+#   empirical: crosscor(r_i, r_j) at lag τ (StatsBase: cor(r_i(t+τ), r_j(t))) #
+#   separable model: ρ_ij(τ) = R_ij * C_t(τ), R = corr. matrix of C_spatial   #
+###############################################################################
 
-freqs = fftfreq(timesteps, 1/sim_config.timestep)
+n_sensors = size(residual, 2)
+R_spatial = cov2cor(C_spatial, sqrt.(diag(C_spatial)))
+xc_lags   = collect(-maxlag:maxlag)
+xc_τ      = xc_lags .* dt
+sensor_pairs = [(i, j) for i in 1:n_sensors for j in i+1:n_sensors]
 
-freq = (0:timesteps-1) ./ (timesteps*sim_config.timestep)
-fr = [freqs[idx[id_max[1]]] for id_max in max_fr_id]
-
-# kernel model for time correlation
-# damped oscillation model
-model(τ, p) = exp.(-abs.(τ)./p[1]) .* cos.(2π*p[2].*τ)
-
-p0 = [2.0, mean(fr)] # initial guess for parameters
-
-p_mean = zeros(length(p0))
-
-# fit the model to each column of the autocorrelation function
-for r in eachcol(acf)
-    p_fit = curve_fit(model, obs_data.t, r, p0)
-    println("Fitted parameters for residual: $(p_fit.param)")
-    p_mean += p_fit.param
+xc_plot = plot(; xlabel=L"\tau \ [\mathrm{s}]", ylabel=L"\rho_{ij}(\tau)", size=half_size,
+    legend=false, ylims=(-1, 1))
+for (k, (i, j)) in enumerate(sensor_pairs)
+    xc = crosscor(residual[:, i], residual[:, j], xc_lags)
+    si, sj = obs_config.sensor_id[i], obs_config.sensor_id[j]
+    plot!(xc_plot, xc_τ, xc; label="Sensor $(si)-$(sj)", color=k)
+    plot!(xc_plot, xc_τ, R_spatial[i, j] .* damped_oscillation(xc_τ, p_fit); label=nothing,
+        color=k, linestyle=:dash)
+    println("cross-correlation sensors $(si)-$(sj): lag-0 = $(round(R_spatial[i, j], digits=3)), " *
+        "max |ρ| = $(round(maximum(abs, xc), digits=3)) at τ = $(xc_τ[argmax(abs.(xc))]) s")
 end
+savefig_cropped(xc_plot, joinpath(out_dir, "residual_crosscor.pdf"))
 
-p_mean = p_mean ./ size(residual, 2)
 
-C_temporal = model(obs_data.t .- obs_data.t', p_mean)
-C_spatial = spatial_cov_mat
+###############################################################################
+# Separate legends (as in create_legend.jl), placed under the panels in LaTeX #
+#   black dashed lines are explained in the captions:                         #
+#   fit (residual_acf)                                                        #
+###############################################################################
 
-C_total = kron(C_spatial, C_temporal)
+legend_style = (legend=:bottom, framestyle=:none, grid=false, showaxis=false,
+    size=(textwidth, 60), legend_background_color=:white, legend_foreground_color=:black)
 
-residual = vec(residual)
+# sensors: residuals, residual_acf, whitened_acf, whitened_qq
+leg_sensors = plot(; legendcolumns=n_sensors +1, legend_style...)
+for i in 1:n_sensors
+    plot!(leg_sensors, [NaN, NaN], [NaN, NaN]; label=sensor_labels[i], color=i)
+end
+plot!(leg_sensors, [NaN, NaN], [NaN, NaN]; label="Fit", color=:black, linestyle=:dash)
+savefig_cropped(leg_sensors, joinpath(out_dir, "legend_sensors.pdf"))
 
-likelihood_dist = MvNormal(zeros(length(residual)), PDMat(C_total))
-
-plot(rand(likelihood_dist, 10), label="Random samples from correlated likelihood")
+# sensor pairs: residual_crosscor
+leg_pairs = plot(; legendcolumns=length(sensor_pairs) + 1, legend_style...)
+for (k, (i, j)) in enumerate(sensor_pairs)
+    plot!(leg_pairs, [NaN, NaN], [NaN, NaN]; label="Sensor $(sensor_labels[i])-$(sensor_labels[j])",
+        color=k)
+end
+plot!(leg_pairs, [NaN, NaN], [NaN, NaN]; label="Separable model", color=:gray, linestyle=:dash)
+savefig_cropped(leg_pairs, joinpath(out_dir, "legend_sensor_pairs.pdf"))

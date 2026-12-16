@@ -5,7 +5,7 @@ Pkg.instantiate()
 using Distributed
 using TOML
 using Serialization
-using Distributions
+
 using Dates
 using PDMats
 using LinearAlgebra
@@ -15,6 +15,7 @@ println("Added $(nworkers()) workers.")
 
 @everywhere begin
     using BathymetryReco
+    using Distributions
 end
 
 config_file = abspath("paper_configs/parametrized/parameterized_normal_prior_config.toml")
@@ -56,66 +57,60 @@ if likelihood_σ == 0.0
     likelihood_σ = vec(std(obs_data.H .- flat_signal, dims=1)) # set to std of flat signal residuals
     println("Calculated likelihood std from flat signal residuals: $(likelihood_σ)")
 end
+if !obs_config.real_data
+    likelihood_σ =  vec(obs_data.noise_std)
+    println("Using $(likelihood_σ) std for Likelihood distribution.")
+end
 
 println("Using $(likelihood_σ) std for Likelihood distribution.")
 likelihood_dist = MvNormal(zeros(size(likelihood_σ)), PDiagMat(likelihood_σ.^2))
 
-# define prior distributions
-prior_dist = Vector{Distribution}()
-for (i, prior_type) in enumerate(mcmc_config.prior.type)
-    prior_param = [mcmc_config.prior.loc[i], mcmc_config.prior.scale[i]]
-    if prior_type == "normal"
-        push!(prior_dist, Normal(prior_param...))
-    elseif prior_type == "uniform"
-        push!(prior_dist, Uniform(prior_param...))
-    else
-        error("Unsupported prior type: $prior_type")
-    end
-end
-
-# define proposal distribution, not used for likelihood scan but needed to create the model
-proposal_kernel = PDMat(Matrix(I, mcmc_config.dim, mcmc_config.dim))
-proposal = RandomWalkProposal(mcmc_config.γ, proposal_kernel)
-
 # add newly calculated information to config
 toml_config["sampler"]["likelihood_var"] = likelihood_σ
 
-pos = Posterior(prior_dist, likelihood_dist)
-model = MCMCModel(pos, forward_model, obs_data, proposal)
 
 target_dir = joinpath("data/results/lp_scan/",
                       "lp_scan_$(Dates.format(now(), "Y-mm-dd-HH-MM-SS"))")
-
-# add newly calculated information to config
-toml_config["sampler"]["likelihood_var"] = likelihood_σ
-
-pos = Posterior(prior_dist, likelihood_dist)
-model = MCMCModel(pos, forward_model, obs_data, Normal(0,1))
 
 ###############################################################################
 # Run likelihood scan                                                #
 ###############################################################################
 
+# log-likelihood: forward model, residual, sum over time steps (same as logjoint)
+@everywhere function scan_ll(p, dist, H)
+    try
+        sim = forward_model(p)
+        sim = length(sim) == length(H) ? reshape(sim, size(H)) : sim
+        r = sim .- H                          # time × sensors
+        return sum(logpdf(dist, r'))          # one column per time step
+    catch err
+        (err isa DimensionMismatch || err isa BoundsError) || rethrow(err)
+        return -Inf                           # failed forward solve
+    end
+end
+
 @everywhere begin
     μs = LinRange(1.5,12.5,23)
-    σs = LinRange(0.01, 0.5, 50)
+    σs = LinRange(0.1, 0.71, 50)
     hs = LinRange(0.0, 0.295, 25)
-    p_grid = [[μ, σ] for μ in μs for σ in σs]
-    p_grid_h = [[μ, 0.05 ,h] for μ in μs for h in hs]
+    p_grid_w = [[μ, σ] for μ in μs for σ in σs]
+    p_grid_h = [[μ, sqrt(0.05) ,h] for μ in μs for h in hs]
 end
 
 println("Grid size: ", length(p_grid_h))
 
-lps = pmap(p->logjoint(model, p), p_grid_h)
+lls_w = pmap(p -> scan_ll(p, likelihood_dist, obs_data.H), p_grid_w)
+lls_h = pmap(p -> scan_ll(p, likelihood_dist, obs_data.H), p_grid_h)
 
 mkpath(target_dir)
 cd(target_dir)
-# Save the log-posterior values
-serialize("log_posterior_values.jls", lps)
+# Save the log-likelihood values
+serialize("log_likelihood_w.jls", lls_w)
+serialize("log_likelihood_h.jls", lls_h)
 # Save the grid points
-serialize("log_posterior_grid_ms.jls", μs)
-serialize("log_posterior_grid_ss.jls", σs)
-serialize("log_posterior_grid_hs.jls", hs)
+serialize("log_likelihood_grid_ms.jls", μs)
+serialize("log_likelihood_grid_ss.jls", σs)
+serialize("log_likelihood_grid_hs.jls", hs)
 open("./experiment_config.toml", "w") do io
     TOML.print(io, toml_config)
 end

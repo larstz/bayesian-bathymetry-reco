@@ -73,3 +73,6 @@ function swe_solver(sim_params::SimulationSetup)
     )
     return solver
 end
+
+with_bc(s::SimulationSetup, file) = SimulationSetup(s.xbounds, s.sensor_pos, s.timestep, s.nx, s.tstart, s.tinterval,
+                                                    s.g, s.kappa, s.dealias, s.scenario, file, s.bathy_name)
