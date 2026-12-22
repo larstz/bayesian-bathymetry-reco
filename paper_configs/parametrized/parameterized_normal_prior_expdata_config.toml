@@ -15,7 +15,7 @@ bathymetry = "exact_bathy"
 sensor_position = [3.5, 5.5, 7.5]
 tinterval = 12
 g = 9.81
-bc_file = "./data/experiment_data/without_bathymetry/Heat1.txt"
+bc_file = "./data/experiment_data/with_bathymetry/Heat1.txt"
 tstart = 32
 
 [observation]
@@ -23,7 +23,7 @@ real_data = true
 sensor_rate = 0.01
 noise_var = 0.0
 sensor_id = [2, 3, 4]
-path = "./data/experiment_data/without_bathymetry/Heat1.txt"
+path = "./data/experiment_data/with_bathymetry/Heat1.txt"
 
 [sampler]
 stepsize = [0.1, 0.05]

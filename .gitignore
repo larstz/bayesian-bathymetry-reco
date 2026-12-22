@@ -13,7 +13,7 @@ LocalPreferences.toml
 configs/*
 !paper_configs/parametrized/peak_test/
 !paper_configs/parametrized/width_test/
-*_test_configs/
+
 plots
 bananatest.jl
 suggested_priors.jl
