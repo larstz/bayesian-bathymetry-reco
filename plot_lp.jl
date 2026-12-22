@@ -167,13 +167,25 @@ end
 
 cd(cwd)
 if length(ARGS) == 2
-    line_colors = [RGBf(0.1216, 0.4667, 0.7059), RGBf(1.0, 0.498, 0.0549), RGBf(0.1725, 0.6275, 0.1725), RGBf(0.5804, 0.4039, 0.7412), RGBf(0.7373, 0.7412, 0.1333), RGBf(0.0902, 0.7451, 0.8118), RGBf(0.8902, 0.4667, 0.7608), RGBf(0.549, 0.3373, 0.2941), RGBf(0.8392, 0.1529, 0.1569), RGBf(0.498, 0.498, 0.498)]
+    line_colors = [
+                    RGBf(0.894, 0.102, 0.110),  # red        #e41a1c
+                    RGBf(1.0,   0.498, 0.0),    # orange     #ff7f00 (your current orange already works)
+                    RGBf(1.0,   1.0,   1.0),    # white      (weak on the yellow region at small b_n)
+                    RGBf(0.969, 0.506, 0.749),  # pink       #f781bf
+                    RGBf(0.647, 0.059, 0.082),  # dark red   #a50f15
+                    RGBf(1.0,   0.0,   1.0),    # magenta    #ff00ff
+                    RGBf(0.0,   0.0,   0.0),    # black      (weak on the dark-purple region)
+                    RGBf(0.992, 0.749, 0.435),  # peach      #fdbf6f
+                    RGBf(0.549, 0.318, 0.039),  # brown      #8c510a
+                    RGBf(0.6,   0.6,   0.6),    # grey
+                ]
 
     chain_experiment = ARGS[2]
     files = readdir(chain_experiment)
     chains = filter(x -> occursin(r"chain_[0-9]+.jls", x), files)
     n_chains = length(chains)
     samples = [deserialize(joinpath(chain_experiment, file)) for file in chains]
+    thin = 10
 
     config = load_config(joinpath(chain_experiment, "experiment_config.toml"))
     prior_settings = config.mcmc_params.prior
@@ -194,10 +206,10 @@ if length(ARGS) == 2
     f_chn = test_plots[plot_id][1]
     println("Plot the MCMC samples")
     for (i,chain) in enumerate(samples)
-        μ = chain[:, 1]
-        σ = chain[:, 2]
+        μ = chain[1:thin:end, 1]
+        σ = chain[1:thin:end, 2]
         scatter!(f_chn.content[1], μ[1], σ[1], color=line_colors[i], markersize=5)
-        lines!(f_chn.content[1], μ, σ, color=line_colors[i], linewidth=2)
+        lines!(f_chn.content[1], μ, σ, color=line_colors[i], linewidth=1)
     end
 
     println("Plotting max posterior")
@@ -205,13 +217,11 @@ if length(ARGS) == 2
     println("Max Posterior: ", idmax)
     max_p = [ps[idmax[1]], ys[idmax[2]]]
     println("Max Posterior: ", max_p)
-    scatter!(f_chn.content[1], max_p[1], max_p[2], color=:grey, markersize=5)
-    scatter!(f_chn.content[1], 4.0, sqrt(0.05), color=:black, markersize=5)
+    scatter!(f_chn.content[1], 4.0, sqrt(0.05), color=:red, markersize=8, marker=:star5)
     chain_elem = [LineElement(color=line_colors[i], linestyle=nothing,
         linepoints=Point2f[(0, i/(n_chains+1)), (1, i/(n_chains+1))]) for i in 1:n_chains]
-    max_elem = MarkerElement(color=:grey, marker=:circle, markersize=5)
-    true_elem = MarkerElement(color=:black, marker=:star5, markersize=5)
-    axislegend(f_chn.content[1], [chain_elem, max_elem, true_elem], ["Chains", "Max Posterior", "Truth"])
+    true_elem = MarkerElement(color=:red, marker=:star5, markersize=8)
+    axislegend(f_chn.content[1], [chain_elem, true_elem], ["Chains", "Target"])
 
     cd(chain_experiment)
 

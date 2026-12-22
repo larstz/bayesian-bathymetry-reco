@@ -12,6 +12,7 @@ using Printf
 using MCMCChains
 using CSV
 using DataFrames
+using LinearAlgebra
 
 include("my_theme.jl")
 theme(:custom)
@@ -148,6 +149,9 @@ if plot_bathys
         joinpath(experiment, "chain_status.csv") :                  # evaluate_single_run.jl
         joinpath(dirname(normpath(experiment)), "chain_status.csv") # evaluate_chains.jl (root)
     status_file = length(ARGS) >= 2 ? ARGS[2] : default_status
+    eval_cmd = obs_config.real_data || occursin("exact_bathy", experiment) ?
+        "julia evaluate_single_run.jl $experiment" :
+        "julia evaluate_chains.jl $(dirname(normpath(experiment)))"
 
     # check chain status exists and is up to date
     newest_chain = maximum(mtime.(joinpath.(experiment, chains)))
@@ -161,7 +165,19 @@ if plot_bathys
     st = CSV.read(status_file, DataFrame)
     st = st[string.(st.target) .== tname, :]
     isempty(st) && @warn "target $tname not found in $status_file (check the target names)"
-    used_ids = st[st.used, :chain]
+    # mass of each mode: sample-based Laplace estimate on the pooled post-burn-in draws (upper bound)
+    log_mass(θ, lp) = mean(lp) + 0.5 * logdet(2π * ℯ * cov(θ))
+    logsumexp(v) = (m = maximum(v); m + log(sum(exp.(v .- m))))
+    modes_g = groupby(st, :mode)
+    logZ = map(collect(modes_g)) do g
+        d = vcat([samples[findfirst(==(c), chain_ids)][burn_in+1:end, :] for c in g.chain]...)
+        log_mass(d[:, 1:n_params], d[:, n_params+1])          # column n_params+1 = lpost
+    end
+    mass_frac = exp.(logZ .- logsumexp(logZ))
+    @info "Modes of $tname" mode=[first(g.mode) for g in modes_g] logZ mass_frac
+
+    for (k, g) in enumerate(modes_g)                  # one pooled figure per mode
+    m, used_ids, w = first(g.mode), g.chain, mass_frac[k]
 
     if isempty(used_ids)
         @warn "No reported chains for $tname; no pooled figure"
@@ -183,23 +199,25 @@ if plot_bathys
                             upper = param_hpd[:, :upper],
                             ess_tail = param_ess[:, :ess],
                             mcse  = param_mcse[:, :mcse])
-        CSV.write(joinpath(experiment, "params_pooled_bi_$(burn_in).csv"), params_df)
+        CSV.write(joinpath(experiment, "params_pooled_mode_$(m)_bi_$(burn_in).csv"), params_df)
 
         B = reduce(vcat, (bathymetry(x, θ)' for θ in eachrow(θ_pool)))
         b_mean_pooled = vec(mean(B, dims = 1))
         hpd_pooled = hpd(Chains(B))
         lo, hi = hpd_pooled[:, :lower], hpd_pooled[:, :upper]
 
-        metrics = DataFrame(target = tname, chains = join(used_ids, ";"), n_samples = size(B, 1),
+        metrics = DataFrame(target = tname, mode = m, log_mass = logZ[k], mass_frac = w, chains = join(used_ids, ";"), n_samples = size(B, 1),
                             rL2 = relL2(b_mean_pooled, exact_b), rLinf = relLinf(b_mean_pooled, exact_b),
                             NRMSE = nrmse(b_mean_pooled, exact_b))
-        CSV.write(joinpath(experiment, "metrics_pooled_bi_$(burn_in).csv"), metrics)
+        CSV.write(joinpath(experiment, "metrics_pooled_mode_$(m)_bi_$(burn_in).csv"), metrics)
 
-        ciplot_pooled = plot(x, exact_b; label="Exact bathymetry", color=:black, ylims=(-0.01,0.21), xlabel=L"x \ [m]", ylabel=L"b(x) \ [m]")
+        ciplot_pooled = plot(x, exact_b; label="Exact bathymetry", color=:black, ylims=(-0.01,0.21), xlabel=L"x \ [m]", ylabel=L"b(x) \ [m]", size=(textwidth, Int(plot_height/2)),
+                             legendtitle=@sprintf("Mode %s, mass fraction %.2f", m, w))
         plot!(ciplot_pooled, x, b_mean_pooled, ribbon=(b_mean_pooled .- lo, hi .- b_mean_pooled),  color=Plots.palette(:default)[1], label="95% HPD")
         plot!(ciplot_pooled, x, b_mean_pooled;   color=Plots.palette(:default)[2], label=latexstring("\\bar{b}_i, \\ \\mathrm{NRMSE} = $(round(nrmse(b_mean_pooled, exact_b), digits=3))"))
         scatter!(ciplot_pooled, [3.5,5.5,7.5], [0,0,0], label="Sensor locations", color=:black, markersize=6, marker=:star5)
-        savefig(ciplot_pooled, joinpath(plot_path, "pngs", "mean_bathy_credible_interval_pooled_$(burn_in).png"))
-        savefig(ciplot_pooled, joinpath(plot_path, "pdfs", "mean_bathy_credible_interval_pooled_$(burn_in).pdf"))
+        savefig(ciplot_pooled, joinpath(plot_path, "pngs", "mean_bathy_credible_interval_pooled_mode_$(m)_$(burn_in).png"))
+        savefig(ciplot_pooled, joinpath(plot_path, "pdfs", "mean_bathy_credible_interval_pooled_mode_$(m)_$(burn_in).pdf"))
     end
+    end # for mode
 end

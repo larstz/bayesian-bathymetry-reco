@@ -118,6 +118,7 @@ function load_observation(file_path::String, t_start::Float64, t_interval::Float
     baseline_id = measurement.Time.<t_start
     base_measurement = Matrix(measurement[baseline_id,r"Sensor[2-4]"])./100 #convert cm to m
     base_noise = std(base_measurement, dims=1)
+    bc_noise = std(Matrix(measurement[baseline_id,r"Sensor1"])./100)
 
     # extract relevant measurement data
     obs_id = t_start.<=measurement.Time.<=t_start+t_interval
@@ -126,6 +127,8 @@ function load_observation(file_path::String, t_start::Float64, t_interval::Float
     observation_H = Matrix(observation[:,r"Sensor[2-4]"])./100 .+0.3 # add 30 cm to all measurements, convert cm to m
     observation_H = observation_H[:, sensor_id] # select only the relevant sensors
 
+    H_bc = observation[:,1]./100 .+0.3
+
     # add noise
     if noise_std > 0.0
         noise = get_perc_noise(observation_H, noise_std)
@@ -133,7 +136,7 @@ function load_observation(file_path::String, t_start::Float64, t_interval::Float
         base_noise = noise_std.*vec(maximum(abs.(observation_H .- observation_H[1,:]'), dims=1))
     end
 
-    return ObservationData(t, sensor_pos, [0.], observation_H, t_start, base_noise)
+    return ObservationData(t, sensor_pos, [0.], observation_H, t_start, base_noise, H_bc, bc_noise)
 end
 
 export SimulationSetup

@@ -15,6 +15,9 @@ using LaTeXStrings
 include("my_theme.jl")
 theme(:custom)
 
+using Plots.PlotMeasures
+default(left_margin=5mm, bottom_margin=8mm, right_margin=3mm, top_margin=2mm)
+
 # usage: julia evaluate_sensitivity.jl <sensitivity_root> [baseline_subdir] [burn_in]
 #
 # <sensitivity_root>/<config>/<run dir per seed>/chain_1.jls   (one subdirectory per prior setting)
@@ -99,6 +102,10 @@ function evaluate_config(dir)
     samples = nothing
     m, N    = length(post), L - burn_in
 
+    acc = [mean(vec(any(view(s, 2:N, 1:d) .!= view(s, 1:N-1, 1:d), dims=2))) for s in post]
+    println("  acceptance (post burn-in) per chain: ", join(round.(acc; digits=3), "  "),
+            "   mean = ", round(mean(acc); digits=3))
+
     xs        = collect(LinRange(Float64.(cfgget(cfg, "simulation", "xbounds"; default=[1.5, 15.0]))..., d))
     sid       = cfgget(cfg, "observation", "sensor_id")
     sensors   = sid !== nothing ? [3.5, 5.5, 7.5][Int.(sid) .- 1] :
@@ -157,7 +164,7 @@ function evaluate_config(dir)
     near     = vec(mean(abs.(XP .- xs[peak_node]) .<= 1.01 * (xs[2] - xs[1]), dims=1))
     switches = [count(side_down[2:end, c] .!= side_down[1:end-1, c]) for c in 1:m]
     chain_df = DataFrame(chain=1:m, seed=seeds, w_down=w, p_max_at_true=at_pk, p_max_near_true=near,
-                         switches=switches)
+                         switches=switches, acc_rate=acc)
 
     # scalar convergence diagnostics (same settings as section B of evaluate_metrics.jl)
     thin = max(1, min(50, fld(N, 400)))
@@ -187,6 +194,7 @@ function evaluate_config(dir)
                :w_down => mean(w), :w_down_se => sem(w), :w_down_chain_min => minimum(w), :w_down_chain_max => maximum(w),
                :chains_visiting_down => count(w .> 0.01), :chains_visiting_up => count(w .< 0.99),
                :switches_total => sum(switches),
+               :acc_rate => mean(acc), :acc_rate_min => minimum(acc), :acc_rate_max => maximum(acc),
                :sec_up_in_down_mm => secmax(side_down, up_reg), :sec_down_in_up_mm => secmax(.!side_down, down_reg),
                :p_max_at_true => mean(at_pk), :p_max_at_true_se => sem(at_pk),
                :p_max_near_true => mean(near), :p_max_near_true_se => sem(near),
@@ -289,8 +297,9 @@ CSV.write(joinpath(out, "sensitivity_chains.csv"), chain_df)
 CSV.write(joinpath(out, "sensitivity_max_location.csv"), pos_df)
 
 println("\nMode weight and diagnostics per setting:")
-display(summ_df[:, [:config; Symbol.(varied); :n_chains; :w_down; :w_down_se; :chains_visiting_down;
-                    :chains_visiting_up; :switches_total; :rhat_logpost; :rhat_nrmse; :ess_bulk_nrmse]])
+display(summ_df[:, [:config; Symbol.(varied); :n_chains; :acc_rate; :acc_rate_min; :acc_rate_max;
+                    :w_down; :w_down_se; :chains_visiting_down; :chains_visiting_up; :switches_total;
+                    :rhat_logpost; :rhat_nrmse; :ess_bulk_nrmse]])
 println("\nSpread across settings (mean reconstruction):")
 display(filter(r -> r.estimator in ("mean", "-") && r.metric in [headline; "weight downstream mode"], ranges_df))
 any(summ_df.chains_visiting_down .== 1 .|| summ_df.chains_visiting_up .== 1) &&
@@ -302,7 +311,7 @@ any(summ_df.chains_visiting_down .== 1 .|| summ_df.chains_visiting_up .== 1) &&
 
 order  = [c for c in [filter(x -> startswith(x, "baseline"), configs); "cs0005"; "cs002"; "var0025"; "var01"; "l3"; "l1"] if c in configs]
 pretty = Dict("cs0005" => L"\sigma_C = 0.005", "cs002" => L"\sigma_C = 0.02", "var0025" => L"\sigma^2 = 0.0025",
-              "var01" => L"\sigma^2 = 0.01", "l1" => L"l = 1", "l3" => L"l = 3")
+              "var01" => L"\sigma^2 = 0.01", "l1" => L"\ell = 1", "l3" => L"\ell = 3")
 lab(c) = startswith(c, "baseline") ? "reference" : get(pretty, c, c)
 
 pm(v, s; d=1) = isnan(s) ? string(round(v; digits=d)) : string(round(v; digits=d), " ± ", round(s; digits=d))
@@ -318,27 +327,32 @@ end
 CSV.write(joinpath(out, "sensitivity_table_paper.csv"), paper)
 
 if make_plots
-    K   = length(configs)
-    xt  = (1:K, configs)
+    K   = length(order)
+    xt  = (1:K, lab.(order))
     sv(p, f) = (savefig(p, joinpath(out, f * ".png")); savefig(p, joinpath(out, f * ".pdf")))
 
-    pw = scatter(1:K, summ_df.w_down, yerror=summ_df.w_down_se, xticks=xt, xrotation=30,
-                 ylabel="weight, maximum downstream of first sensor", label="pooled ± se", ylims=(0, 1))
-    for (k, c) in enumerate(configs)
-        wc = chain_df.w_down[chain_df.config .== c]
-        scatter!(pw, fill(k + 0.15, length(wc)), wc, color=:gray, markersize=3, label=(k == 1 ? "single chains" : ""))
-    end
-    sv(pw, "sensitivity_mode_weight")
+    scopes  = ("downstream","upstream")                      # e.g. ("overall", "downstream", "upstream"); see note
+    offsets = length(scopes) == 1 ? (0.0,) : Tuple(range(-0.15, 0.15; length=length(scopes)))
 
-    for met in ("1-NRMSE", "7-b at true peak node")
-        pn = plot(xticks=xt, xrotation=30, ylabel=met)
-        for (o, scope) in zip((-0.15, 0.0, 0.15), ("overall", "downstream", "upstream"))
-            r = filter(x -> x.scope == scope && x.estimator == "mean" && x.metric == met, long_df)
-            k = indexin(r.config, configs)
-            scatter!(pn, k .+ o, r.value, yerror=r.se, label=scope)
+    for (met, ylab, sc, tline) in (("1-NRMSE", "NRMSE [%]", 1.0, false),
+                                   ("5-max", "height of maximum [m]", 1.0, true,),
+                                   ("7-b at true peak node", "b at true peak node [m]", 1.0, true))
+        rs = [filter(x -> x.scope == s && x.estimator == "mean" && x.metric == met, long_df) for s in scopes]
+        yv = reduce(vcat, [sc .* [r.value .- replace(r.se, NaN => 0.0); r.value .+ replace(r.se, NaN => 0.0)] for r in rs])
+        tv = sc * unique(long_df.truth[long_df.metric .== met])[1]
+        tline && push!(yv, tv)
+        lo, hi = extrema(yv); pad = 0.08 * (hi - lo + eps())
+        pn = plot(xticks=xt, xrotation=30, ylabel=ylab, ylims=(lo - pad, hi + pad),
+                  legend=(length(scopes) > 1 || tline ? :best : false))
+        for (o, scope, r) in zip(offsets, scopes, rs)
+            r = filter(x -> x.config in order, r)
+            k = indexin(r.config, order)
+            scatter!(pn, k .+ o, sc .* r.value, yerror=sc .* r.se, label=scope)
         end
-        met == "7-b at true peak node" &&
-            hline!(pn, [unique(long_df.truth[long_df.metric .== met])[1]], color=:black, linestyle=:dash, label="truth")
+        if met != "1-NRMSE"
+            plot!(pn, legend=:false)
+        end
+        tline && hline!(pn, [tv], color=:black, linestyle=:dash, label="truth")
         sv(pn, "sensitivity_" * replace(lowercase(met), r"[^a-z0-9]+" => "_"))
     end
 end
@@ -350,39 +364,42 @@ if make_plots
     so = summ_df[indexin(order, summ_df.config), :]
 
     # (a) weight of the downstream class
-    pw = plot(xticks=xt, xrotation=30, ylabel="weight, maximum downstream of first sensor", ylims=(0, 1),
-              legend=:topleft)
+    pw = plot(xticks=xt, xrotation=30, ylabel="weight, downstream mode", ylims=(-0.05, 1.05),
+              legend=:outerright)
     for (k, c) in enumerate(order)
         wc = chain_df.w_down[chain_df.config .== c]
-        scatter!(pw, fill(k + 0.15, length(wc)), wc, color=:gray, markersize=3, label=(k == 1 ? "single chains" : ""))
+        scatter!(pw, fill(k + 0.15, length(wc)), wc, color=:gray, markersize=4, label=(k == 1 ? "single chains" : ""))
     end
-    scatter!(pw, 1:K, so.w_down, yerror=so.w_down_se, color=:black, label="pooled ± se")
+    scatter!(pw, 1:K, so.w_down, yerror=so.w_down_se, markersize=2, color=:black, label="pooled ± se")
     sv(pw, "sensitivity_mode_weight")
 
     # (b) posterior probability of the position of the maximum
     pp = plot(xlabel=L"\mathrm{position\ of\ maximum} \ [\mathrm{m}]", ylabel="posterior probability",
-              xlims=(minimum(pos_df.x), 6.0))
+              xlims=(minimum(pos_df.x), 7.0))
     for c in order
         r = pos_df[pos_df.config .== c, :]
-        plot!(pp, r.x, r.share, marker=:circle, markersize=2, label=lab(c), linestyle=(c == "l1" ? :dash : :solid))
+        plot!(pp, r.x, r.share, marker=:circle, markersize=3, label=lab(c), linestyle=(c == "l1" ? :dash : :solid))
     end
     vline!(pp, [long_df.truth[findfirst(==("6-max_loc"), long_df.metric)]], color=:black, linestyle=:dash, label="truth")
     vline!(pp, [s_first], color=:gray, linestyle=:dot, label="first sensor")
     sv(pp, "sensitivity_max_location")
 
-    # (c) downstream class mean: height of the maximum and NRMSE (l = 1 as open symbol)
+    # (c) downstream class mean: height of the maximum and NRMSE (l = 1 as open symbol), one figure each
     dm = filter(r -> r.scope == "downstream" && r.estimator == "mean", long_df)
-    panels = Any[]
-    for (met, ylab, sc, tline) in (("5-max", "height of maximum [mm]", 1000.0, true), ("1-NRMSE", "NRMSE [%]", 1.0, false))
+    for (met, ylab, sc, tline, fname) in (("5-max", "height of maximum [mm]", 1000.0, true, "sensitivity_downstream_height"),
+                                          ("1-NRMSE", "NRMSE [%]", 1.0, false, "sensitivity_downstream_nrmse"))
         r  = dm[dm.metric .== met, :]
         r  = r[indexin(order, r.config), :]
         ok = r.config .!= "l1"
         k  = collect(1:K)
-        p  = plot(xticks=xt, xrotation=30, ylabel=ylab, legend=false)
+        se = replace(r.se, NaN => 0.0)
+        yv = [sc .* (r.value .- se); sc .* (r.value .+ se)]
+        tline && push!(yv, sc * r.truth[1])
+        lo, hi = extrema(yv); pad = 0.08 * (hi - lo + eps())
+        p  = plot(xticks=xt, xrotation=30, ylabel=ylab, legend=false, ylims=(lo - pad, hi + pad))
         scatter!(p, k[ok], sc .* r.value[ok], yerror=sc .* r.se[ok], color=:black)
         scatter!(p, k[.!ok], sc .* r.value[.!ok], yerror=sc .* r.se[.!ok], markercolor=:white, markerstrokecolor=:black)
         tline && hline!(p, [sc * r.truth[1]], color=:black, linestyle=:dash)
-        push!(panels, p)
+        sv(p, fname)
     end
-    sv(plot(panels..., layout=(1, 2), size=(900, 350)), "sensitivity_downstream")
 end

@@ -142,11 +142,11 @@ end
 
 # residuals r_i(t) = H_obs,i(t) - F_i(0)
 residual_plot = plot(obs_data.t, 1e3 .* residual; label=permutedims(sensor_labels),
-    xlabel=L"t \ [\mathrm{s}]", ylabel=L"R_i(t) \ [\mathrm{mm}]", size=half_size, legend=false)
+    xlabel=L"t \ [\mathrm{s}]", ylabel=L"R_i(t) \ [\mathrm{mm}]", legend=false)
 
 # empirical ACF per sensor and the jointly fitted damped oscillation
 acf_plot = plot(lags, acf; label=permutedims(sensor_labels),
-    xlabel=L"\tau \ [\mathrm{s}]", ylabel=L"\rho(\tau)", size=half_size, legend=false, ylims=(-1, 1))
+    xlabel=L"\tau \ [\mathrm{s}]", ylabel=L"\rho(\tau)", legend=false, ylims=(-1, 1))
 plot!(acf_plot, lags, damped_oscillation(lags, p_fit); label="Fit", color=:black, linestyle=:dash)
 
 savefig_cropped(residual_plot, joinpath(out_dir, "residuals.pdf"))
@@ -164,14 +164,11 @@ xc_lags   = collect(-maxlag:maxlag)
 xc_τ      = xc_lags .* dt
 sensor_pairs = [(i, j) for i in 1:n_sensors for j in i+1:n_sensors]
 
-xc_plot = plot(; xlabel=L"\tau \ [\mathrm{s}]", ylabel=L"\rho_{ij}(\tau)", size=half_size,
-    legend=false, ylims=(-1, 1))
+xc_plot = plot(; xlabel=L"\tau \ [\mathrm{s}]", ylabel=L"\rho_{ij}(\tau)", ylims=(-1, 1))
 for (k, (i, j)) in enumerate(sensor_pairs)
     xc = crosscor(residual[:, i], residual[:, j], xc_lags)
     si, sj = obs_config.sensor_id[i], obs_config.sensor_id[j]
     plot!(xc_plot, xc_τ, xc; label="Sensor $(si)-$(sj)", color=k)
-    plot!(xc_plot, xc_τ, R_spatial[i, j] .* damped_oscillation(xc_τ, p_fit); label=nothing,
-        color=k, linestyle=:dash)
     println("cross-correlation sensors $(si)-$(sj): lag-0 = $(round(R_spatial[i, j], digits=3)), " *
         "max |ρ| = $(round(maximum(abs, xc), digits=3)) at τ = $(xc_τ[argmax(abs.(xc))]) s")
 end

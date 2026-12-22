@@ -96,8 +96,8 @@ peak_node = argmax(exact_b)                                          # node 13 f
 chainlbl  = ["chain $(c) (seed $(seeds[c]))" for c in eachindex(seeds)]
 seedlbl   = reshape(chainlbl, 1, :)
 
-regions = ("all free" => trues(length(xf)), "x < 8 m" => xf .< 8.0,
-           "2 m ≤ x < 8 m" => (xf .>= 2.0) .& (xf .< 8.0), "x ≥ 8 m" => xf .>= 8.0)
+regions = ("all free" => trues(length(xf)), "x < 7.5 m" => xf .< 7.5,
+           "3.5 m ≤ x < 7.5 m" => (xf .>= 3.5) .& (xf .< 7.5), "x ≥ 7.5 m" => xf .>= 7.5)
 
 println("Chains (sorted by seed): ", seeds, ", burn-in = $burn_in, kept samples per chain = $(size(chain_tensor, 1))")
 
@@ -145,8 +145,7 @@ if do_chi2
     σ_lik = Float64.(σ_cfg)
     n_t   = length(0:rate:tint)          # loaders keep t ∈ 0:sensor_rate:tinterval → 1001; check once against size(obs_data.H, 1)
     C_ll  = -n_t * sum(log.(sqrt(2π) .* σ_lik))    # Gaussian normalisation constant contained in the stored log likelihood
-    n_obs = n_t * length(σ_lik)
-else
+    n_obs = n_t * length(σ_lik)else
     println("χ² check skipped (no iid likelihood with stored σ, sensor_rate and tinterval in the config)")
 end
 
@@ -160,41 +159,6 @@ chain_df = DataFrame(chain=1:m, seed=seeds, acceptance=acc, mean_logp=logp, max_
                      mean_loglik=loglk, mean_logprior=logpri, mean_chi2=chi2)
 CSV.write(joinpath(experiment, "chains_overview.csv"), chain_df); display(chain_df)
 do_chi2 && println("χ² reference: n_obs = $n_obs, sd of χ²(n_obs) = $(round(sqrt(2n_obs); digits=1))")
-
-###############################################################################
-# Check for multiple modes                                                    #
-#                                                                             #
-# Screening without prior knowledge of the mode structure:                    #
-#   bimodality coefficient per node (> 5/9 suggests bimodality, screening)    #
-#   direction of largest between-/within-chain variance ratio and PC1         #
-# Corner plots of the most bimodal nodes, the true peak node and one          #
-# prior-dominated node (≈ 10 m), pooled and coloured by chain.                #
-###############################################################################
-N   = size(chain_tensor_free, 1)
-X   = reduce(vcat, [chain_tensor_free[:, :, c] for c in 1:m])   # pooled samples, (N·m) × n_free
-cid = repeat(1:m, inner=N)
-
-function bimodality_coefficient(x)
-    n = length(x); z = (x .- mean(x)) ./ std(x)
-    g = mean(z .^ 3); k = mean(z .^ 4) - 3
-    return (g^2 + 1) / (k + 3 * (n - 1)^2 / ((n - 2) * (n - 3)))
-end
-bc = [bimodality_coefficient(X[:, j]) for j in 1:length(free)]
-
-thin_mm = max(1, fld(size(X, 1), 50_000))                        # ≈ 50 000 thinned samples
-Xt, ct  = X[1:thin_mm:end, :], cid[1:thin_mm:end]
-Z   = (Xt .- mean(Xt, dims=1)) ./ std(Xt, dims=1)
-Fs  = svd(Z)
-Wc  = mean([cov(Z[ct .== c, :]) for c in 1:m])                     # within-chain covariance
-Bc  = cov(reduce(vcat, [mean(Z[ct .== c, :], dims=1) for c in 1:m])) # between-chain covariance of the chain means
-Eg  = eigen(Symmetric(Bc), Symmetric(Wc + 1e-8I))
-vbw = Eg.vectors[:, end] ./ norm(Eg.vectors[:, end])
-proj = Z * vbw
-println("multimodality screening: max bimodality coefficient = $(round(maximum(bc); digits=3)) at x = $(round(xf[argmax(bc)]; digits=2)) m; ",
-        "largest between/within-chain variance ratio = $(round(Eg.values[end]; digits=3)); PC1 variance share = ",
-        round(Fs.S[1]^2 / sum(Fs.S .^ 2); digits=3))
-CSV.write(joinpath(experiment, "multimodality_nodes.csv"),
-          DataFrame(x=xf, bimodality_coefficient=bc, pc1_loading=Fs.V[:, 1], between_within_loading=vbw))
 
 # corner plot: 1D histograms on the diagonal, 2D histograms (or scatter coloured by group) below
 function corner(V, names; bins=60, thin=10, groups=nothing, panel=230)
@@ -239,33 +203,6 @@ function add_truth!(pc, truth, k; color=:red)
 end
 sv(p, f) = (savefig(p, joinpath(experiment, f * ".png")); savefig(p, joinpath(experiment, f * ".pdf")))
 
-if show_plots
-    pbc = plot(xf, bc, xlabel=L"x \ [\mathrm{m}]", ylabel="bimodality coefficient", label="")
-    hline!(pbc, [5 / 9], color=:red, linestyle=:dash, label="5/9")
-    scatter!(pbc, sensors, fill(minimum(bc), length(sensors)), label="Sensor locations", color=:black, markersize=6, marker=:star5)
-    sv(pbc, "bimodality_coefficient")
-
-    pld = plot(xf, [Fs.V[:, 1] vbw], label=["PC1 loading" "between/within-chain direction"], xlabel=L"x \ [\mathrm{m}]", ylabel="loading")
-    sv(pld, "mode_direction_loadings")
-    sv(histogram(proj, bins=100, normalize=:pdf, label="", xlabel="projection on between/within-chain direction"),
-       "mode_direction_histogram")
-    ptr = plot(xlabel="sample (after burn-in, thinned)", ylabel="projection")
-    for c in 1:m
-        pc_ = proj[ct .== c]
-        st  = max(1, fld(length(pc_), 2000))
-        plot!(ptr, 1:st:length(pc_), pc_[1:st:end], label=chainlbl[c], linewidth=0.5)
-    end
-    sv(ptr, "mode_direction_trace")
-
-    # nodes: the three most bimodal nodes, the true peak node and one prior-dominated node
-    jsel = sort(unique([partialsortperm(bc, 1:min(3, length(bc)), rev=true); peak_node - 1; argmin(abs.(xf .- 10.0))]))
-    nlab = ["b($(round(xf[j]; digits=2)) m)" for j in jsel]
-    pn = corner(X[:, jsel], nlab)
-    add_truth!(pn, exact_b[free][jsel], length(jsel))
-    sv(pn, "corner_nodes")
-    sv(corner(X[:, jsel], nlab; groups=repeat(chainlbl, inner=N), thin=20), "corner_nodes_by_chain")
-end
-
 ###############################################################################
 # Compute derived statistics for bumps                                        #
 #                                                                             #
@@ -280,8 +217,10 @@ end
 ###############################################################################
 Δx      = xs[2] - xs[1]
 s_first = minimum(sensors)                                       # first measuring sensor
-down    = xf .>= 8.0
+down    = xf .>= 7.5
 full(i, c) = [0; chain_tensor_free[i, :, c]; 0]
+N       = size(chain_tensor_free, 1)                                 # post-burn-in draws per chain
+X       = reduce(vcat, [chain_tensor_free[:, :, c] for c in 1:m])    # pooled draws, (N·m) × n_free
 
 τ_marg = quantile(vec(X[:, down]), 0.975)                          # per node (robustness check)
 τ_sim  = quantile(vec(maximum(X[:, down], dims=2)), 0.95)          # per sample (used below)
@@ -308,7 +247,7 @@ println("samples with nothing above τ: ", round(100 * mean(isnan.(XC)); digits=
 SPREAD_CUT, SHARE_LO, SHARE_HI = 0.34, 0.1, 0.9
 EX  = max.(chain_tensor_free .- τ_sim, 0)                                  # N × n_free × m
 Mu  = dropdims(sum(EX[:, xf .< s_first, :], dims=2), dims=2)
-Md  = dropdims(sum(EX[:, (xf .>= s_first) .& (xf .< 8.0), :], dims=2), dims=2)
+Md  = dropdims(sum(EX[:, (xf .>= s_first) .& (xf .< 7.5), :], dims=2), dims=2)
 PS  = Md ./ (Mu .+ Md)                                                     # NaN if no excess before 8 m
 valid  = .!isnan.(XC)
 single = valid .& (SP .<= SPREAD_CUT)
@@ -379,7 +318,7 @@ function class_stats(mask)
     sel(M) = filter(isfinite, reduce(vcat, [M[mask[:, c], c] for c in 1:m]))
     return (μ=μ, lo=lo, hi=hi, n=n, weight=n / (N * m),
             nrmse=sqrt(mean((μ .- exact_b) .^ 2)) / (maximum(exact_b) - minimum(exact_b)) * 100,
-            peak=maximum(μ), peakx=xs[argmax(μ)], cov_bump=mean(inb[bmp]), cov_x_lt_8=mean(inb[(xs .> xs[1]) .& (xs .< 8.0)]),
+            peak=maximum(μ), peakx=xs[argmax(μ)], cov_bump=mean(inb[bmp]), cov_x_lt_8=mean(inb[(xs .> xs[1]) .& (xs .< 7.5)]),
             loglik=mean(sel(LL)), logprior=has_logprior ? mean(sel(LP)) : NaN, volume=mean(sel(VOL)))
 end
 classes = ["maximum downstream of first sensor"   => side,
@@ -465,10 +404,23 @@ truth_f   = exact_b[free]
 cov_chain = (truth_f .>= hpd_lower) .& (truth_f .<= hpd_upper)   # n_free × n_chains
 cov_pool  = (truth_f .>= pool_lo) .& (truth_f .<= pool_hi)
 
-coverage_df = DataFrame(region=String[], pooled=Float64[], chain_mean=Float64[], chain_min=Float64[], chain_max=Float64[])
+n_ch = size(cov_chain, 2)
+coverage_df = DataFrame(region=String[], n=Int[], covered=Int[], pooled=Float64[],
+                        chain_mean=Float64[], chain_min=Float64[], chain_max=Float64[],
+                        missed=String[])
+for c in 1:n_ch
+    coverage_df[!, "missed chain $c"] = String[]           # one column per chain
+end
+
+fmt(x) = join(string.(round.(x, digits=2)), " ")          # positions in m, space-separated
+
 for (name, msk) in regions
     per_chain = vec(mean(cov_chain[msk, :], dims=1))
-    push!(coverage_df, (name, mean(cov_pool[msk]), mean(per_chain), minimum(per_chain), maximum(per_chain)))
+    row = Any[name, sum(msk), sum(cov_pool[msk]), mean(cov_pool[msk]),
+              mean(per_chain), minimum(per_chain), maximum(per_chain),
+              fmt(xf[msk .& .!cov_pool])]
+    append!(row, [fmt(xf[msk .& .!cov_chain[:, c]]) for c in 1:n_ch])
+    push!(coverage_df, row)
 end
 CSV.write(joinpath(experiment, "coverage.csv"), coverage_df); display(coverage_df)
 
@@ -559,19 +511,19 @@ if show_plots
 
     plot!(comp_plot_mean, [NaN, NaN], [NaN, NaN], label="Chain means ($n_chains chains)")
     plot!(comp_plot_mean, Shape([NaN], [NaN]), ribbon=[.05,.05], fillalpha=0.15,
-      linealpha=0, label="95% HPD per chain")
+      linealpha=0.25, label="95% HPD per chain")
     savefig(comp_plot_mean, experiment*"/bathy_multi_chain_mean_$(burn_in).png")
     savefig(comp_plot_mean, experiment*"/bathy_multi_chain_mean_$(burn_in).pdf")
 
     plot!(comp_plot_map, [NaN, NaN], [NaN, NaN], label="Chain MAP sample ($n_chains chains)")
     plot!(comp_plot_map, Shape([NaN], [NaN]), ribbon=[.05,.05], fillalpha=0.15,
-      linealpha=0, label="95% HPD per chain")
+      linealpha=0.25, label="95% HPD per chain")
     savefig(comp_plot_map, experiment*"/bathy_multi_chain_map_$(burn_in).png")
     savefig(comp_plot_map, experiment*"/bathy_multi_chain_map_$(burn_in).pdf")
 
-    plot!(comp_plot_map, [NaN, NaN], [NaN, NaN], label="Chain median sample ($n_chains chains)")
-    plot!(comp_plot_map, Shape([NaN], [NaN]), ribbon=[.05,.05], fillalpha=0.15,
-      linealpha=0, label="95% HPD per chain")
+    plot!(comp_plot_med, [NaN, NaN], [NaN, NaN], label="Chain medians ($n_chains chains)")
+    plot!(comp_plot_med, Shape([NaN], [NaN]), ribbon=[.05,.05], fillalpha=0.15,
+      linealpha=0.25, label="95% HPD per chain")
     savefig(comp_plot_med, experiment*"/bathy_multi_chain_median_$(burn_in).png")
     savefig(comp_plot_med, experiment*"/bathy_multi_chain_median_$(burn_in).pdf")
 
@@ -588,9 +540,9 @@ if show_plots
 
     # pooled posterior (only meaningful where R-hat is acceptable)
     plo, phi = [0; pool_lo; 0], [0; pool_hi; 0]
-    pooled_plot = plot(xs, exact_b, color=:black, label="Exact bathymetry", xlabel=xlab, ylabel=ylab, ylims=(ylo, yhi), grid=true)
-    plot!(pooled_plot, xs, pooled_mean, ribbon=(pooled_mean .- plo, phi .- pooled_mean), fillalpha=0.3, label="Mean, 95% HPD (all chains)")
-    scatter!(pooled_plot, sensors, zeros(length(sensors)), label="Sensor locations", color=:black, markersize=6, marker=:star5)
+    pooled_plot = plot(xs, exact_b, color=:black, label="", xlabel=xlab, ylabel=ylab, ylims=(ylo, yhi), grid=true)
+    plot!(pooled_plot, xs, pooled_mean, ribbon=(pooled_mean .- plo, phi .- pooled_mean), fillalpha=0.3, label="pooled mean, 95% HPD")
+    scatter!(pooled_plot, sensors, zeros(length(sensors)), label="", color=:black, markersize=6, marker=:star5)
     savefig(pooled_plot, experiment*"/bathy_pooled_mean_$(burn_in).png")
     savefig(pooled_plot, experiment*"/bathy_pooled_mean_$(burn_in).pdf")
 

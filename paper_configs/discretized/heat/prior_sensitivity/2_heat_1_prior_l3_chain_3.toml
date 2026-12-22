@@ -1,0 +1,56 @@
+title = "prior sensitivity: l3, chain 3"
+
+[postprocessing]
+burn_in = 20000
+
+[output]
+save = true
+path = "./data/results/paper_results/revision/chains"
+
+[simulation]
+xbounds = [1.5, 15.0]
+dealias = 1.5
+scenario = "waterchannel"
+nx = 64
+timestep = 0.01
+kappa = 0.2
+bathymetry = "exact_bathy"
+sensor_position = [3.5, 5.5, 7.5]
+tinterval = 10
+g = 9.81
+bc_file = "./data/experiment_data/with_bathymetry/Heat1.txt"
+tstart = 32
+
+[observation]
+real_data = true
+sensor_rate = 0.01
+noise_var = 0.0
+sensor_id = [2, 3, 4]
+path = "./data/experiment_data/with_bathymetry/Heat1.txt"
+
+[sampler]
+burn_in = 0
+init = []
+nx = 64
+initial = []
+stepsize = [0.003]
+likelihood_var = 0.0
+n_samples = 100000
+seed = 4321
+n_chains = 1
+
+    [sampler.proposal]
+    lengthscale = 3
+    kernel = "smooth"
+    type = "rw"
+    var = 1.0
+
+    [sampler.prior]
+    lengthscale = 3
+    loc = 0.0
+    type = ["smooth", "sparse"]
+    scale = 0.01
+    var = 0.005
+
+[likelihood]
+type = "correlated"

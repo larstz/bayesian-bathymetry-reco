@@ -1,0 +1,51 @@
+title = "Adjoint (gradient descent) bathymetry reconstruction, Angel et al. (2024)"
+
+[output]
+save = true
+path = "./data/results/paper_results"
+
+# Forward model: keep identical to the MCMC run this is compared with.
+# Angel et al. used nx = 64 (68 in their v2.0.0 params.py), timestep = 1e-3, tstart = 30.
+[simulation]
+xbounds = [1.5, 15.0]
+dealias = 1.5
+scenario = "waterchannel"
+nx = 64
+timestep = 0.01
+kappa = 0.2
+bathymetry = "exact_bathy"
+sensor_position = [3.5, 5.5, 7.5]
+tinterval = 10
+g = 9.81
+bc_file = "./data/experiment_data/with_bathymetry/Heat1.txt"
+tstart = 32
+
+[observation]
+real_data = true
+sensor_rate = 0.01
+noise_var = 0.0
+sensor_id = [2, 3, 4]
+path = "./data/experiment_data/with_bathymetry/Heat1.txt"
+
+# Values of the reference implementation (measured_obs/params.py, v2.0.0):
+# lambd = 1e-5 multiplies ||b_x||^2, lambda_b = 1e-7 multiplies ||b||^2
+# (Eq. (11) and Sec. 4 of Angel et al. state the opposite assignment).
+[adjoint]
+gamma = 0.5
+delta = 0.5
+lambda_L2 = 1e-7
+lambda_H1 = 1e-5
+kernel_var = 0.045      # exp(-((x - x_i)/0.3)^2) = exp(-(x - x_i)^2/(2*0.045))
+alpha = 128.0           # initial step size of the Armijo line search
+beta = 0.5              # step size reduction
+armijo_c = 1e-5
+tol = 1e-7              # stop if max|v| < tol (sup-norm, as in the reference code)
+max_iter = 2000
+nx_eval = 64            # equidistant points for NRMSE, as for the MCMC results
+check_gradient = true   # Taylor test at b = 0 before the optimisation
+
+    # true restores the behaviour of the reference implementation
+    [adjoint.legacy]
+    adjoint_bc_time = false   # u(L, T) instead of u(L, t) in the adjoint boundary condition
+    kernel_weights = false    # objective and gradient with different sensor weights
+    armijo_sign = false       # sufficient-decrease term with the wrong sign

@@ -81,19 +81,19 @@ CSV.write(joinpath(out_dir, "pooled_posterior.csv"),
 # Plot: pooled mean (+ 95 % band if available) vs adjoint vs reference
 # ---------------------------------------------------------------------------
 p = plot(xlabel = L"x \ [\mathrm{m}]", ylabel = L"b(x) \ [\mathrm{m}]", grid = true)
+plot!(p, xs, b_ref, color = :black, label = "")
+plot!(p, xs, b_adj, ls = :dash, label = "adjoint optimisation", color = Plots.palette(:default)[1])
 plot!(p, xs, b_pool, ribbon = (b_pool .- q_low, q_high .- b_pool), fillalpha = 0.2,
-      label = "pooled mean, 95% CI")
-plot!(p, xs, b_adj, ls = :dash, label = "adjoint optimisation")
-plot!(p, xs, b_ref, color = :black, label = "exact")
+      label = "pooled mean, 95% HPD", color = Plots.palette(:default)[2])
 scatter!(p, [3.5, 5.5, 7.5], zeros(3), color = :black, marker = :star5, markersize = 6,
-         label = "sensors")
+    label = "")
 savefig(p, joinpath(out_dir, "adjoint_vs_pooled.png"))
 savefig(p, joinpath(out_dir, "adjoint_vs_pooled.pdf"))
 
 p = plot(xlabel = L"x \ [\mathrm{m}]", ylabel = L"b(x) \ [\mathrm{m}]", grid = true)
-plot!(p, xs, b_pool_median, ribbon = (b_pool_median .- q_low, q_high .- b_pool_median), fillalpha = 0.2,
-      label = "pooled median, 95% CI")
 plot!(p, xs, b_adj, ls = :dash, label = "adjoint optimisation")
+plot!(p, xs, b_pool_median, ribbon = (b_pool_median .- q_low, q_high .- b_pool_median), fillalpha = 0.2,
+      label = "pooled median, 95% HPD")
 plot!(p, xs, b_ref, color = :black, label = "exact")
 scatter!(p, [3.5, 5.5, 7.5], zeros(3), color = :black, marker = :star5, markersize = 6,
          label = "sensors")
@@ -113,7 +113,7 @@ colstat(f, df) = NamedTuple{Tuple(Symbol.(names(df)))}(Tuple(f.(eachcol(df))))
 results = DataFrame([
     merge((method = "adjoint optimisation",),  metrics(b_adj)),
     merge((method = "pooled posterior mean",), metrics(b_pool)),
-    merge((method = "pooled posterior median"), metrics(b_pool_median)),
+    merge((method = "pooled posterior median",), metrics(b_pool_median)),
     merge((method = "chain means: mean",), colstat(mean, per_chain)),
     merge((method = "chain means: se",),   colstat(se,   per_chain)),
 ])

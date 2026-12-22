@@ -9,14 +9,17 @@ pt2LaTex = 72/72.27
 textwidth = desired_width_pt*pt2LaTex # 390 points for PDF
 plot_height = Int(round(390 * 0.618 * pt2LaTex)) # Golden ratio for height
 
+half_width  = 0.48 * textwidth                 # matches width=0.48\textwidth in LaTeX
+half_size   = (half_width, 0.8 * half_width)
+
 add_theme(:custom, PlotTheme(
     fontfamily = plot_font,
     linewidth = 1,
     markersize = 2,
-    labelfontsize = 8,
-    tickfontsize = 8,
-    legendfontsize = 8,
-    titlefontsize = 8,
+    labelfontsize = 10,
+    tickfontsize = 10,
+    legendfontsize = 10,
+    titlefontsize = 10,
     framestyle = :box,
     label = nothing,
     margin = 4pt,

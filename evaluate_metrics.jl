@@ -103,7 +103,7 @@ pchip(v) = PCHIPInterpolation(v, xs; extrapolation=ExtrapolationType.Constant)
 b_range  = maximum(exact_b) - minimum(exact_b)
 
 # region split: sensor-informed part vs. part downstream of the last sensor (prior-dominated)
-X_SPLIT = 8.0
+X_SPLIT = 7.5
 inner   = (xs .> xs[1]) .& (xs .< X_SPLIT)          # free nodes upstream of X_SPLIT
 outer   = (xs .>= X_SPLIT) .& (xs .< xs[end])       # free nodes from X_SPLIT on
 println("region split at x = $X_SPLIT m (last sensor at $(maximum(sensors)) m): ",

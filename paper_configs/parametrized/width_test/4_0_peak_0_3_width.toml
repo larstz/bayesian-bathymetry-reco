@@ -26,10 +26,10 @@ sensor_id = [2, 3, 4]
 path = "/perm/mat/cls1557/bayesian-inference/data/simulations/toy_measurement/waterchannel_gaussian_1_peaks/[4.0, 0.3]"
 
 [sampler]
-stepsize = [0.1, 0.01]
+stepsize = [0.007, 0.0015]
 nx = 2
 likelihood_var = 0.0
-n_samples = 2000
+n_samples = 10000
 burn_in = 0
 initial = [[2.0, 0.25], [3.0, 0.25], [4.0, 0.25], [5.0, 0.25], [6.0, 0.25], [7.0, 0.25], [8.0, 0.25]]
 n_chains = 7

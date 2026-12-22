@@ -176,3 +176,7 @@ for ((i, j), n) in zip(pairs, names)
 end
 vline!(p, [0], color=:black, ls=:dash, label="")
 savefig(p, joinpath(sim_dir, "crosscorr_agnostic_heat1.pdf"))
+
+
+# Compare flat-sim to bathy-sim
+

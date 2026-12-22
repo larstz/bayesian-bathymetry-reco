@@ -19,9 +19,6 @@ function movmean(x, w)                       # centred moving average, window sh
 end
 envelope(H, w) = hcat([sqrt.(movmean((H[:, i] .- H[1, i]) .^ 2, w)) for i in axes(H, 2)]...)
 
-with_bc(s::SimulationSetup, file) = SimulationSetup(s.xbounds, s.sensor_pos, s.timestep, s.nx, s.tstart, s.tinterval,
-                                                    s.g, s.kappa, s.dealias, s.scenario, file, s.bathy_name)
-
 """
     calibrate_error_model(sim_config, sensor_id, calib_files; dim, T_wave=1/0.35, s_quiet=1e-4)
 
@@ -69,7 +66,9 @@ function calibrate_error_model(sim_config::SimulationSetup, sensor_id, calib_fil
     end
     isposdef(R) || error("R is not positive definite")
 
-    return (; α, σ0_flat=σ0, ℓ, f, R, w_env=w, s_quiet, sensor_id=collect(sensor_id), calib_files=collect(calib_files))
+    settings = (; sim_config.tstart, sim_config.tinterval, sim_config.nx, sim_config.kappa, sim_config.timestep)
+    return (; α, σ0_flat=σ0, ℓ, f, R, w_env=w, s_quiet, sensor_id=collect(sensor_id),
+            calib_files=collect(calib_files), settings)
 end
 
 """
